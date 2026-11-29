@@ -40,9 +40,10 @@ relay_assert_no_registration_material() {
 	done
 	[[ ! -e "${RELAY_PREFIX_LIB}" ]] || hit+=("dir ${RELAY_PREFIX_LIB} (full-edge state)")
 	if [[ -d "${RELAY_PREFIX_ETC}" ]]; then
+		# -D skip: a FIFO or device inside the prefix must never block this gate (a blocking open() would hang it)
 		while IFS= read -r f; do
 			[[ -n "$f" ]] && hit+=("secret name inside ${f}")
-		done < <(grep -rIlE "${RELAY_FORBIDDEN_TEXT}" "${RELAY_PREFIX_ETC}" 2>/dev/null || true)
+		done < <(grep -rIlE -D skip "${RELAY_FORBIDDEN_TEXT}" "${RELAY_PREFIX_ETC}" 2>/dev/null || true)
 	fi
 	if ((${#hit[@]})); then
 		printf '  - %s\n' "${hit[@]}" >&2
@@ -137,6 +138,62 @@ relay_assert_relay_range_clean() {
 		printf '%s\n' "$stray" >&2
 		die "sockets inside the relay range 49152-65535 are not owned by turnserver (listed above); restart or reconfigure their owners and re-run"
 	fi
+}
+
+# ---- optional extra TURN secrets (host-local turn-extra-secrets) -----------------
+# One more `static-auth-secret=` line per secret, appended to coturn.conf AFTER opec has rendered it
+# (the same pattern as relay_append_legacy_directives). Deliberately implemented here and not in opec:
+# the upgrader keeps an installed opec that "supports the relay subcommands", so a feature that needed
+# a newer opec would take coturn down on the first upgrade that ships it. Bash has no such dependency.
+RELAY_EXTRA_SECRETS=() # set by relay_extra_secrets_load
+
+# relay_extra_secrets_load <extra-file> <node-secret-file> — validate the OPTIONAL extra secret file and
+# fill RELAY_EXTRA_SECRETS (die on any violation; messages carry the rule and the line NUMBER, never a
+# secret). Absent file, an empty file, or a file of only blank/# comment lines = no extra secrets, valid.
+# Contract (the node-secret contract): regular file (a symlink or FIFO is refused WITHOUT being opened, so
+# nothing can hang), mode exactly 600, one hard link, owned by the user running this, each secret line
+# exactly 43 chars of [A-Za-z0-9_-], at most 2 secrets, distinct, and none equal to a node secret.
+relay_extra_secrets_load() {
+	local f="$1" node="$2" mode uid nlink line n=0 s
+	local -a nodelines=()
+	RELAY_EXTRA_SECRETS=()
+	[[ -e "$f" || -L "$f" ]] || return 0
+	[[ ! -L "$f" ]] || die "turn-extra-secrets ${f}: is a symlink (refused)"
+	[[ -f "$f" ]] || die "turn-extra-secrets ${f}: not a regular file (refused)"
+	read -r mode uid nlink < <(stat -c '%a %u %h' -- "$f") || die "turn-extra-secrets ${f}: cannot stat"
+	[[ "$mode" == 600 ]] || die "turn-extra-secrets ${f}: mode ${mode}, want 600"
+	[[ "$nlink" == 1 ]] || die "turn-extra-secrets ${f}: ${nlink} hard links, want 1"
+	[[ "$uid" == "$(id -u)" ]] || die "turn-extra-secrets ${f}: owner uid ${uid}, want $(id -u)"
+	mapfile -t nodelines < "$node"
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		n=$((n + 1))
+		[[ -z "$line" || "$line" == \#* ]] && continue
+		[[ "$line" =~ ^[A-Za-z0-9_-]{43}$ ]] || die "turn-extra-secrets ${f}: line ${n} is not exactly 43 chars of [A-Za-z0-9_-]"
+		for s in "${nodelines[@]+"${nodelines[@]}"}" "${RELAY_EXTRA_SECRETS[@]+"${RELAY_EXTRA_SECRETS[@]}"}"; do
+			[[ "$line" != "$s" ]] || die "turn-extra-secrets ${f}: line ${n} duplicates a node secret or an earlier line"
+		done
+		RELAY_EXTRA_SECRETS+=("$line")
+	done < "$f"
+	((${#RELAY_EXTRA_SECRETS[@]} <= 2)) || die "turn-extra-secrets ${f}: ${#RELAY_EXTRA_SECRETS[@]} secrets, at most 2 allowed"
+}
+
+# relay_append_extra_secrets <coturn.conf> — one static-auth-secret line per RELAY_EXTRA_SECRETS entry.
+# printf is a shell builtin: the secrets never enter argv.
+relay_append_extra_secrets() {
+	local s
+	for s in "${RELAY_EXTRA_SECRETS[@]+"${RELAY_EXTRA_SECRETS[@]}"}"; do
+		printf 'static-auth-secret=%s\n' "$s" >> "$1"
+	done
+}
+
+# relay_extra_secret_fingerprints — "extra secret N: sha256 xxxxxxxx" per RELAY_EXTRA_SECRETS entry
+# (comment and blank lines of the file are not secrets). Builtin printf into a pipe, never argv.
+relay_extra_secret_fingerprints() {
+	local n=0 s
+	for s in "${RELAY_EXTRA_SECRETS[@]+"${RELAY_EXTRA_SECRETS[@]}"}"; do
+		n=$((n + 1))
+		printf 'extra secret %d: sha256 %s\n' "$n" "$(printf '%s' "$s" | sha256sum | cut -c1-8)"
+	done
 }
 
 # relay_secret_fingerprints <file> — "line N: sha256 xxxxxxxx" per secret line.

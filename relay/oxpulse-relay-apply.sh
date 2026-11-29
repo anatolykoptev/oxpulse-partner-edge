@@ -21,16 +21,18 @@ die() { printf '[relay-apply] ERR: %s\n' "$*" >&2; exit 1; }
 # shellcheck source=relay-lib.sh
 . "${LIB}/relay-lib.sh"
 relay_assert_no_registration_material
+"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" || die "node-secret is invalid (see above)"
+relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+# Optional extra secrets: validated here with the same function the prestart uses, so an operator sees the
+# error before the restart. An empty file (or comments only) is valid and means "no extra secrets": the
+# restart below then drops a revoked one from the running coturn.
 EXTRA="${PREFIX_ETC}/turn-extra-secrets"
-if [[ -e "$EXTRA" || -L "$EXTRA" ]]; then
-	"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" --extra-file "$EXTRA" \
-		|| die "node-secret or turn-extra-secrets is invalid (see above)"
-	relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+relay_extra_secrets_load "$EXTRA" "${PREFIX_ETC}/node-secret"
+if ((${#RELAY_EXTRA_SECRETS[@]})); then
 	log "extra secrets (turn-extra-secrets), also accepted by coturn:"
-	relay_secret_fingerprints "$EXTRA"
-else
-	"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" || die "node-secret is invalid (see above)"
-	relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+	relay_extra_secret_fingerprints
+elif [[ -e "$EXTRA" ]]; then
+	log "turn-extra-secrets is present and empty: no extra secrets after this restart"
 fi
 
 [[ "${NO_RESTART:-0}" = 1 ]] && { log "coturn NOT restarted (NO_RESTART=1)"; exit 0; }

@@ -33,24 +33,7 @@ pub fn render(src: &Path, dst: &Path) -> Result<()> {
 /// `secret_file` (see [`secret_file::read_node_secrets`] for the file contract).
 /// The secrets never enter the environment and are never printed.
 pub fn render_with_secret_file(src: &Path, dst: &Path, secret_path: &Path) -> Result<()> {
-    render_with_secret_files(src, dst, secret_path, None)
-}
-
-/// As [`render_with_secret_file`], plus the optional extra secret file
-/// ([`secret_file::read_extra_secrets`]): its lines follow the node secret
-/// lines, one `static-auth-secret=` line each. `None` renders byte-identically
-/// to [`render_with_secret_file`].
-pub fn render_with_secret_files(
-    src: &Path,
-    dst: &Path,
-    secret_path: &Path,
-    extra_path: Option<&Path>,
-) -> Result<()> {
-    let mut secrets = secret_file::read_node_secrets(secret_path)?;
-    if let Some(extra) = extra_path {
-        let more = secret_file::read_extra_secrets(extra, &secrets)?;
-        secrets.extend(more);
-    }
+    let secrets = secret_file::read_node_secrets(secret_path)?;
     let lines = secret_file::secret_lines(&secrets);
     let rendered = render_string_pre(src, dst, |tpl| {
         tpl.replace(

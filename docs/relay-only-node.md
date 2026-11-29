@@ -97,31 +97,37 @@ rate-limited against restart loops, and runs sandboxed.
 
 ## Extra secrets (a credential for one consumer, e.g. a test environment)
 
-`/etc/oxpulse-partner-edge/turn-extra-secrets` is an **optional**, host-local file. When it exists, each
-line becomes one more `static-auth-secret=` line after the node secret lines, so coturn also accepts
-credentials minted with it (coturn supports several shared secrets). It exists so that one consumer, such
-as the staging environment, can hold a credential scoped to this relay that production does not use: the
-consumer never holds the node secret, and revoking it is deleting its line and running `oxpulse-relay-apply`.
-It does **not** use the rotation-overlap slot of `node-secret` (at most 2 lines), so a rotation and an extra
-secret can coexist.
+`/etc/oxpulse-partner-edge/turn-extra-secrets` is an **optional**, host-local file. Each secret line becomes one
+more `static-auth-secret=` line in `coturn.conf`, after the node secret lines, so coturn also accepts credentials
+minted with it (coturn supports several shared secrets). It exists so that one consumer, such as the staging
+environment, can hold a credential scoped to this relay that production does not use: the consumer never holds the
+node secret, and the secret is revocable on its own. It does **not** use the rotation-overlap slot of `node-secret`
+(at most 2 lines), so a rotation and an extra secret can coexist.
 
-- Contract: the same as `node-secret` (root-owned, mode exactly `0600`, single hard link, not a symlink,
-  `^[A-Za-z0-9_-]{43}$` per line, distinct), 1 or 2 lines, and no line may equal a node secret. Generate one
-  with `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`.
-- Absent file: nothing changes. The prestart passes no extra argument and `coturn.conf` renders exactly as it
-  did before this file existed.
-- Present but invalid (wrong mode, malformed, a symlink, a node secret reused): `oxpulse-relay-prestart` refuses
-  and coturn does not start. `oxpulse-relay-apply` validates both files first, so an operator sees the error
-  before the restart; an unattended restart (the daily upgrade) with a file broken afterwards stays down until it
-  is fixed, the same as for `node-secret`.
-- Survives reinstall and upgrade: it is not a shipped file, `install-relay.sh` and `oxpulse-relay-upgrade` never
-  write or remove it, and it is read at every coturn start. Its lines never appear in logs, argv or the
-  environment (`oxpulse-relay-apply` prints `sha256` prefixes only).
+- Contract (the `node-secret` contract): a regular file (a symlink or a FIFO is refused without being opened, so
+  nothing can hang), mode exactly `0600`, one hard link, owned by the user running the script (root), each secret
+  line exactly 43 chars of `[A-Za-z0-9_-]`, at most 2 secrets, distinct, and none equal to a node secret. Blank
+  lines and full-line `#` comments are allowed. Generate a secret with
+  `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`.
+- **Absent, empty, or comments-only = no extra secrets, and valid.** Revoking the only extra secret is therefore
+  "empty the file (or delete it), then `oxpulse-relay-apply`": the restart is what drops the secret from the running
+  coturn (coturn reads secrets at start). `oxpulse-relay-apply` says so when it finds an empty file.
+- Implemented in bash (`relay_extra_secrets_load` / `relay_append_extra_secrets` in `relay-lib.sh`, called by
+  `oxpulse-relay-prestart`), **not in opec**: the prestart calls opec exactly as before whether the file exists or not.
+  The upgrader keeps an installed opec that supports the relay subcommands, so a feature that needed a newer opec
+  would take coturn down on the first upgrade that ships it. This one needs nothing but the scripts of the same
+  release, and a prestart that finds an older `relay-lib.sh` starts coturn without extras instead of failing.
+- Present but invalid (wrong mode, malformed line, a symlink or FIFO, a node secret reused, more than 2): the prestart
+  refuses and coturn does not start; `oxpulse-relay-apply` runs the same validation first, so an operator sees the
+  error before the restart. An unattended restart (the daily upgrade) after the file was broken stays down until it is
+  fixed, the same as for `node-secret`.
+- Survives reinstall and upgrade: not a shipped file, never written or removed by `install-relay.sh` or
+  `oxpulse-relay-upgrade`, read at every coturn start. Its lines never appear in logs, argv or the environment
+  (`oxpulse-relay-apply` prints `sha256` prefixes only).
 - Delivery, like the node secret: `sudo install -m 0600 -o root -g root /dev/stdin /etc/oxpulse-partner-edge/turn-extra-secrets`,
   then `sudo oxpulse-relay-apply`. **That restarts coturn** and drops live allocations: use the quiet window.
-- Scope: the extra secret is accepted on every transport this relay serves (UDP/TCP 3478, TURNS on 443) and shares
-  the node's quotas (`total-quota`, `bps-capacity`); coturn has no per-secret quota. A leak of it lets the holder
-  allocate on this relay only.
+- Scope: accepted on every transport this relay serves (UDP/TCP 3478, TURNS on 443); shares the node's quotas
+  (`total-quota`, `bps-capacity`), since coturn has no per-secret quota. A leak lets the holder allocate on this relay only.
 
 ## Rotation
 
