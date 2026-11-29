@@ -21,8 +21,17 @@ die() { printf '[relay-apply] ERR: %s\n' "$*" >&2; exit 1; }
 # shellcheck source=relay-lib.sh
 . "${LIB}/relay-lib.sh"
 relay_assert_no_registration_material
-"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" || die "node-secret is invalid (see above)"
-relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+EXTRA="${PREFIX_ETC}/turn-extra-secrets"
+if [[ -e "$EXTRA" || -L "$EXTRA" ]]; then
+	"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" --extra-file "$EXTRA" \
+		|| die "node-secret or turn-extra-secrets is invalid (see above)"
+	relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+	log "extra secrets (turn-extra-secrets), also accepted by coturn:"
+	relay_secret_fingerprints "$EXTRA"
+else
+	"${OPEC}" check-node-secret --file "${PREFIX_ETC}/node-secret" || die "node-secret is invalid (see above)"
+	relay_secret_fingerprints "${PREFIX_ETC}/node-secret"
+fi
 
 [[ "${NO_RESTART:-0}" = 1 ]] && { log "coturn NOT restarted (NO_RESTART=1)"; exit 0; }
 # StartLimitBurst would otherwise refuse the operator's recovery attempt.

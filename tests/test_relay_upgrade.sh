@@ -138,7 +138,7 @@ up() { # run the upgrader under the fake node's seams
 		RELAY_GATE_TRIES=2 RELAY_GATE_INTERVAL=0 "$@" bash "$UP" $UPARGS 2>&1
 }
 # fake opec that supports the relay subcommands (so the upgrader does not fetch one)
-printf '#!/bin/bash\n[[ "$*" == *--help* ]] && echo "--secret-file"\nexit 0\n' > "$T/bin/opec-ok"; chmod +x "$T/bin/opec-ok"
+printf '#!/bin/bash\n[[ "$*" == *--help* ]] && echo "--secret-file --extra-secret-file --extra-file"\nexit 0\n' > "$T/bin/opec-ok"; chmod +x "$T/bin/opec-ok"
 setup_opec() { cp "$T/bin/opec-ok" "$N/opec"; }
 installed() { awk '{print $1; exit}' "$N/share/oxpulse-partner-edge/VERSION"; }
 restarts()  { grep -c 'systemctl restart oxpulse-relay-coturn' "$SYSLOG" || true; }
@@ -285,6 +285,13 @@ node; printf '#!/bin/bash\necho OLDOPEC\nexit 1\n' > "$N/opec"; chmod +x "$N/ope
 before_opec="$(sha256sum "$N/opec" | cut -d' ' -f1)"
 UPARGS="--apply 1.2.3" up >/dev/null; rc=$?
 [[ "$rc" -eq 0 && "$(sha256sum "$N/opec" | cut -d' ' -f1)" != "$before_opec" ]] && pass "an unsupported opec is replaced with the swap on success" || fail "opec replaced on success (rc=$rc)"
+# an opec that has the relay subcommands but NOT the extra-secret flags is replaced (else a node with a
+# turn-extra-secrets file would keep coturn down after the upgrade). Mutation: revert opec_supports to the
+# `--secret-file`-only probe -> this fails.
+node; printf '#!/bin/bash\n[[ "$*" == *--help* ]] && echo "--secret-file"\nexit 0\n' > "$N/opec"; chmod +x "$N/opec"; WITH_OPEC=1 mkrelease 1.2.3
+before_opec="$(sha256sum "$N/opec" | cut -d' ' -f1)"
+UPARGS="--apply 1.2.3" up >/dev/null; rc=$?
+[[ "$rc" -eq 0 && "$(sha256sum "$N/opec" | cut -d' ' -f1)" != "$before_opec" ]] && pass "an opec without the extra-secret flags is replaced with the swap" || fail "opec without extra-secret flags replaced (rc=$rc)"
 node; printf '#!/bin/bash\necho OLDOPEC\nexit 1\n' > "$N/opec"; chmod +x "$N/opec"; CORRUPT=opec-amd64 WITH_OPEC=1 mkrelease 1.2.3; before_opec="$(sha256sum "$N/opec" | cut -d' ' -f1)"
 UPARGS="--apply 1.2.3" up >/dev/null; rc=$?
 [[ "$rc" -eq 10 && "$(sha256sum "$N/opec" | cut -d' ' -f1)" == "$before_opec" ]] && pass "a tampered opec is refused before anything changes" || fail "tampered opec refused (rc=$rc)"

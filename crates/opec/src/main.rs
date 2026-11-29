@@ -79,6 +79,11 @@ enum Commands {
         /// secret-lines placeholder. Relay-only nodes; never read from env/argv.
         #[arg(long)]
         secret_file: Option<PathBuf>,
+        /// coturn only, with --secret-file: optional extra TURN secret file
+        /// (same contract, 1-2 lines, never equal to a node secret). Each line
+        /// becomes one more `static-auth-secret=` line after the node secrets.
+        #[arg(long, requires = "secret_file")]
+        extra_secret_file: Option<PathBuf>,
     },
     /// Validate a relay node's TURN secret file; prints only the line count.
     /// Exit 0 = valid. Used as the relay coturn unit's ExecStartPre gate.
@@ -86,6 +91,9 @@ enum Commands {
         /// Path to the secret file.
         #[arg(long)]
         file: PathBuf,
+        /// Also validate the optional extra secret file against it.
+        #[arg(long)]
+        extra_file: Option<PathBuf>,
     },
 }
 
@@ -168,19 +176,29 @@ fn main() {
     let result = match cli.command {
         Commands::Tenant { action } => run_tenant(action),
         Commands::Secrets { action } => opec::secrets::dispatch(action),
-        Commands::CheckNodeSecret { file } => opec::render::secret_file::read_node_secrets(&file)
-            .map(|s| {
+        Commands::CheckNodeSecret { file, extra_file } => {
+            opec::render::secret_file::read_node_secrets(&file).and_then(|s| {
                 println!("node secret ok: {} line(s)", s.len());
-            }),
+                if let Some(extra) = extra_file {
+                    let e = opec::render::secret_file::read_extra_secrets(&extra, &s)?;
+                    println!("extra secret ok: {} line(s)", e.len());
+                }
+                Ok(())
+            })
+        }
         Commands::Render {
             kind,
             tpl,
             out,
             secret_file,
+            extra_secret_file,
         } => match (kind, secret_file) {
-            (RenderKind::Coturn, Some(sf)) => {
-                opec::render::coturn::render_with_secret_file(&tpl, &out, &sf)
-            }
+            (RenderKind::Coturn, Some(sf)) => opec::render::coturn::render_with_secret_files(
+                &tpl,
+                &out,
+                &sf,
+                extra_secret_file.as_deref(),
+            ),
             (_, Some(_)) => Err(anyhow::anyhow!(
                 "--secret-file is only valid for `render coturn`"
             )),

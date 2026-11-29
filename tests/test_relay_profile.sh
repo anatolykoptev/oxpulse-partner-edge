@@ -340,6 +340,36 @@ PSETC="$(mktemp -d "$T/ps-etc.XXXXXX")"
 run_prestart OPEC_CHECK_FAIL=1 && rc=0 || rc=$?
 if [[ "$rc" -ne 0 ]] && grep -q '^opec check-node-secret' "$PSLOG" && ! grep -q '^opec render' "$PSLOG" && [[ ! -e "$PSETC/coturn.conf" ]]; then pass "prestart: invalid node-secret -> fails, no render"; else fail "prestart: invalid node-secret -> fails, no render (rc=$rc)"; fi
 
+# --- prestart: optional turn-extra-secrets (host-local; absent = byte-identical call to before) ---
+# Mutation: delete the `render_extra=(...)` assignment in oxpulse-relay-prestart.sh -> the "present" case fails;
+# make the check unconditional (always pass --extra-file) -> the "absent" case fails.
+PSETC="$(mktemp -d "$T/ps-etc.XXXXXX")"
+run_prestart && rc=0 || rc=$?
+if [[ "$rc" -eq 0 ]] && ! grep -q -e '--extra' "$PSLOG" \
+	&& grep -qxF "opec check-node-secret --file $PSETC/node-secret" "$PSLOG" \
+	&& grep -qxF "opec render coturn --tpl $PSETC/coturn-relay.conf.tpl --out $PSETC/coturn.conf --secret-file $PSETC/node-secret" "$PSLOG"; then
+	pass "prestart: no turn-extra-secrets -> check and render calls carry no extra argument"
+else fail "prestart: no turn-extra-secrets -> check and render calls carry no extra argument (rc=$rc): $(cat "$PSLOG")"; fi
+PSETC="$(mktemp -d "$T/ps-etc.XXXXXX")"
+printf '%s\n' "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" > "$PSETC/turn-extra-secrets"; chmod 600 "$PSETC/turn-extra-secrets"
+run_prestart && rc=0 || rc=$?
+if [[ "$rc" -eq 0 ]] \
+	&& grep -qxF "opec check-node-secret --file $PSETC/node-secret --extra-file $PSETC/turn-extra-secrets" "$PSLOG" \
+	&& grep -qxF "opec render coturn --tpl $PSETC/coturn-relay.conf.tpl --out $PSETC/coturn.conf --secret-file $PSETC/node-secret --extra-secret-file $PSETC/turn-extra-secrets" "$PSLOG"; then
+	pass "prestart: turn-extra-secrets present -> validated and passed to the render"
+else fail "prestart: turn-extra-secrets present -> validated and passed to the render (rc=$rc): $(cat "$PSLOG")"; fi
+[[ "$(<"$PS/out")" != *XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX* ]] && pass "prestart: never prints an extra secret" || fail "prestart: never prints an extra secret"
+# a malformed file is refused: the stub opec fails the check, nothing renders, coturn.conf stays absent
+PSETC="$(mktemp -d "$T/ps-etc.XXXXXX")"
+printf 'junk\n' > "$PSETC/turn-extra-secrets"; chmod 600 "$PSETC/turn-extra-secrets"
+run_prestart OPEC_CHECK_FAIL=1 && rc=0 || rc=$?
+if [[ "$rc" -ne 0 ]] && ! grep -q '^opec render' "$PSLOG" && [[ ! -e "$PSETC/coturn.conf" ]]; then pass "prestart: invalid turn-extra-secrets -> fails, no render"; else fail "prestart: invalid turn-extra-secrets -> fails, no render (rc=$rc)"; fi
+# a dangling symlink is NOT 'absent': it is passed on (and refused by opec), never silently skipped
+PSETC="$(mktemp -d "$T/ps-etc.XXXXXX")"
+ln -s "$PSETC/nowhere" "$PSETC/turn-extra-secrets"
+run_prestart && rc=0 || rc=$?
+if grep -q -e '--extra-file' "$PSLOG"; then pass "prestart: a dangling symlink at turn-extra-secrets is passed to opec, not skipped"; else fail "prestart: a dangling symlink at turn-extra-secrets is passed to opec, not skipped"; fi
+
 # --- prestart renders the TLS/DTLS directives for the binary that will run ---------------
 mkbin() { printf '#!/bin/bash\n%s\n' "$2" > "$PS/$1"; chmod +x "$PS/$1"; }
 mkbin ts461 'echo "Version Coturn-4.6.1 '"'"'Gorst'"'"'"'
@@ -382,6 +412,16 @@ rf=$(grep -n -m1 'reset-failed oxpulse-relay-coturn' "$APLOG" | cut -d: -f1); rs
 ck=$(grep -n -m1 '^opec check-node-secret' "$APLOG" | cut -d: -f1)
 if [[ "$rc" -eq 0 && -n "$rf" && -n "$rs" && -n "$ck" && "$ck" -lt "$rf" && "$rf" -lt "$rs" ]]; then pass "apply: check-node-secret -> reset-failed -> restart"; else fail "apply order (rc=$rc ck=$ck rf=$rf rs=$rs): $(cat "$AP/out")"; fi
 [[ "$(<"$AP/out")" != *"$S1"* ]] && pass "apply never prints the secret" || fail "apply never prints the secret"
+
+# apply with an extra file: both files validated together, extra fingerprints printed, no secret printed
+printf '%s\n' "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" > "$AP/turn-extra-secrets"; chmod 600 "$AP/turn-extra-secrets"
+: > "$APLOG"
+PATH="$AP:$PATH" ALLOW_NONROOT=1 PREFIX_ETC="$AP" PREFIX_LIB="$T/no-such-lib" RELAY_LIB_DIR="$R" OPEC="$AP/opec" bash "$R/oxpulse-relay-apply.sh" >"$AP/out" 2>&1 && rc=0 || rc=$?
+if [[ "$rc" -eq 0 ]] && grep -qxF "opec check-node-secret --file $AP/node-secret --extra-file $AP/turn-extra-secrets" "$APLOG" \
+	&& grep -q 'extra secrets' "$AP/out" && [[ "$(<"$AP/out")" != *XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX* ]]; then
+	pass "apply: turn-extra-secrets validated with the node secret, fingerprints only"
+else fail "apply: turn-extra-secrets validated with the node secret, fingerprints only (rc=$rc): $(cat "$AP/out")"; fi
+rm -f "$AP/turn-extra-secrets"
 
 # --- reverse guard: the full-edge scripts refuse on a relay node ---
 mkdir -p "$T/rev"; : > "$T/rev/relay.env"

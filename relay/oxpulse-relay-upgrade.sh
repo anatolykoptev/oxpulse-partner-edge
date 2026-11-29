@@ -183,8 +183,15 @@ stage_release() {
 # ensure_opec VER STAGE — the template must render with the installed opec. If it
 # cannot (older than the relay subcommands), install the release's opec, which
 # is checksummed in the same SHA256SUMS.
+# "Supports" includes the extra-secret flags the shipped prestart/apply use when
+# /etc/oxpulse-partner-edge/turn-extra-secrets exists: an opec that has the relay
+# subcommands but not those flags would refuse that file and keep coturn down, so
+# it is replaced with the release's opec along with the swap.
 opec_supports() {
-	"$1" check-node-secret --help >/dev/null 2>&1 && "$1" render coturn --help 2>&1 | grep -q -- '--secret-file'
+	local h
+	h="$("$1" check-node-secret --help 2>&1)" && grep -q -- '--extra-file' <<< "$h" \
+		&& h="$("$1" render coturn --help 2>&1)" && grep -q -- '--secret-file' <<< "$h" \
+		&& grep -q -- '--extra-secret-file' <<< "$h"
 }
 ensure_opec() { # <ver> <stage>
 	if [[ -x "$OPEC_DST" ]] && opec_supports "$OPEC_DST"; then return 0; fi

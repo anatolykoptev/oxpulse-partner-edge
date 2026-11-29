@@ -19,6 +19,8 @@ pub const SECRET_LINES_PLACEHOLDER: &str = "{{STATIC_AUTH_SECRET_LINES}}";
 pub const SECRET_LEN: usize = 43;
 /// Current secret + (during a bump) the previous one.
 pub const MAX_SECRETS: usize = 2;
+/// Operator-added extra secrets (a separate file, see [`read_extra_secrets`]).
+pub const MAX_EXTRA_SECRETS: usize = 2;
 
 /// Read and validate `path`; returns the secrets in file order.
 ///
@@ -28,6 +30,33 @@ pub const MAX_SECRETS: usize = 2;
 /// the effective user running opec (root in the installer), and hold 1..=2
 /// distinct valid lines.
 pub fn read_node_secrets(path: &Path) -> Result<Vec<String>> {
+    read_secret_file(path, MAX_SECRETS)
+}
+
+/// Read and validate the optional EXTRA secret file: same file contract as the
+/// node secret file (root-owned, 0600, single hard link, no symlink, base64url
+/// 43-char lines, distinct), 1..=[`MAX_EXTRA_SECRETS`] lines, and no line may
+/// equal a node secret (an extra secret that is the node's own would not be an
+/// extra credential). Each extra secret becomes one more `static-auth-secret=`
+/// line, so coturn also accepts credentials minted with it (coturn supports
+/// several shared secrets). For a credential scoped to one consumer (e.g. a
+/// test environment) that must be revocable without touching the node secret
+/// and without using the rotation-overlap slot of the node file.
+pub fn read_extra_secrets(path: &Path, node: &[String]) -> Result<Vec<String>> {
+    let extra = read_secret_file(path, MAX_EXTRA_SECRETS)?;
+    for (i, s) in extra.iter().enumerate() {
+        if node.contains(s) {
+            bail!(
+                "secret file {}: line {} equals a node secret",
+                path.display(),
+                i + 1
+            );
+        }
+    }
+    Ok(extra)
+}
+
+fn read_secret_file(path: &Path, max: usize) -> Result<Vec<String>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -68,18 +97,22 @@ pub fn read_node_secrets(path: &Path) -> Result<Vec<String>> {
     let mut text = String::new();
     file.read_to_string(&mut text)
         .with_context(|| format!("secret file {}: unreadable or not UTF-8", path.display()))?;
-    parse_secrets(&text).with_context(|| format!("secret file {}", path.display()))
+    parse_secrets_max(&text, max).with_context(|| format!("secret file {}", path.display()))
 }
 
 /// Validate the file CONTENT (no filesystem checks). Split out for unit tests.
 pub fn parse_secrets(text: &str) -> Result<Vec<String>> {
+    parse_secrets_max(text, MAX_SECRETS)
+}
+
+fn parse_secrets_max(text: &str, max: usize) -> Result<Vec<String>> {
     let body = text.strip_suffix('\n').unwrap_or(text);
     if body.is_empty() {
         bail!("empty");
     }
     let lines: Vec<&str> = body.split('\n').collect();
-    if lines.len() > MAX_SECRETS {
-        bail!("{} lines, at most {} allowed", lines.len(), MAX_SECRETS);
+    if lines.len() > max {
+        bail!("{} lines, at most {} allowed", lines.len(), max);
     }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {

@@ -95,6 +95,34 @@ rate-limited against restart loops, and runs sandboxed.
      and a `coturn-tls` payload, both with `channel_handshake_ok: true`
    - `journalctl -u oxpulse-relay-health` shows `channel coturn reported OK`.
 
+## Extra secrets (a credential for one consumer, e.g. a test environment)
+
+`/etc/oxpulse-partner-edge/turn-extra-secrets` is an **optional**, host-local file. When it exists, each
+line becomes one more `static-auth-secret=` line after the node secret lines, so coturn also accepts
+credentials minted with it (coturn supports several shared secrets). It exists so that one consumer, such
+as the staging environment, can hold a credential scoped to this relay that production does not use: the
+consumer never holds the node secret, and revoking it is deleting its line and running `oxpulse-relay-apply`.
+It does **not** use the rotation-overlap slot of `node-secret` (at most 2 lines), so a rotation and an extra
+secret can coexist.
+
+- Contract: the same as `node-secret` (root-owned, mode exactly `0600`, single hard link, not a symlink,
+  `^[A-Za-z0-9_-]{43}$` per line, distinct), 1 or 2 lines, and no line may equal a node secret. Generate one
+  with `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`.
+- Absent file: nothing changes. The prestart passes no extra argument and `coturn.conf` renders exactly as it
+  did before this file existed.
+- Present but invalid (wrong mode, malformed, a symlink, a node secret reused): `oxpulse-relay-prestart` refuses
+  and coturn does not start. `oxpulse-relay-apply` validates both files first, so an operator sees the error
+  before the restart; an unattended restart (the daily upgrade) with a file broken afterwards stays down until it
+  is fixed, the same as for `node-secret`.
+- Survives reinstall and upgrade: it is not a shipped file, `install-relay.sh` and `oxpulse-relay-upgrade` never
+  write or remove it, and it is read at every coturn start. Its lines never appear in logs, argv or the
+  environment (`oxpulse-relay-apply` prints `sha256` prefixes only).
+- Delivery, like the node secret: `sudo install -m 0600 -o root -g root /dev/stdin /etc/oxpulse-partner-edge/turn-extra-secrets`,
+  then `sudo oxpulse-relay-apply`. **That restarts coturn** and drops live allocations: use the quiet window.
+- Scope: the extra secret is accepted on every transport this relay serves (UDP/TCP 3478, TURNS on 443) and shares
+  the node's quotas (`total-quota`, `bps-capacity`); coturn has no per-secret quota. A leak of it lets the holder
+  allocate on this relay only.
+
 ## Rotation
 
 Rotation uses the overlap window: add the new secret as a second line and run
