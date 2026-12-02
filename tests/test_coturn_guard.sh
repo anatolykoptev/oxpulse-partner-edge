@@ -467,7 +467,7 @@ mkstatus() { # mkstatus NAME -> sets SD with a healthy fixture
 	chmod +x "$SD/bin/nft" "$SD/bin/pgrep" "$SD/bin/ss"
 }
 status_rc() { # status_rc -> rc of `guard status` against $SD
-	NFT="$SD/bin/nft" PGREP_BIN="$SD/bin/pgrep" SS_BIN="$SD/bin/ss" PROC_DIR="$SD/proc" \
+	ETC_DIR="$SD/etc" NFT="$SD/bin/nft" PGREP_BIN="$SD/bin/pgrep" SS_BIN="$SD/bin/ss" PROC_DIR="$SD/proc" \
 		RESERVED_PORTS_FILE="$SD/reserved" COTURN_CONF="$SD/coturn.conf" "$REPO_ROOT/$GUARD" status >"$SD/out" 2>&1
 }
 mkstatus ok;  status_rc && pass "status: healthy fixture -> in force (rc 0)" || fail "status failed on a healthy fixture: $(cat "$SD/out")"
