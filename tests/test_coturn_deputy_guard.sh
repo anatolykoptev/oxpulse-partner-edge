@@ -8,6 +8,14 @@
 # must not turn the relay flow into a "ct reply" that r1 waves through), the exact
 # match text, the all-or-nothing load, and that `status` goes red on any drift.
 #
+# Real nft: tests/fixtures/coturn-deputy-nft-list-chain-<nft version>.txt are verbatim
+# `nft list chain` captures (nft 1.0.6 and 1.1.6, taken in a throwaway container netns
+# after loading `guard render` of the sample file below; only the content hash was
+# normalised by the test), so `status` is tested against what nft really prints, not
+# against its own renderer. To refresh: render the sample, `nft -f` it in
+# `docker run --rm --cap-add NET_ADMIN <alpine|debian> ...` (own netns, never the host),
+# `nft list chain inet coturn_self_relay_guard output`.
+#
 # Oracles are hand-written literals (RFC 5737 documentation addresses), not values
 # computed by the guard. Every host seam is stubbed: nothing here touches nft,
 # sysctl, ufw/firewalld, docker or /etc.
@@ -28,10 +36,15 @@ setup() {
 #!/bin/bash
 echo "nft $*" >> "$T/nft.log"
 case "$*" in
-	*"-c -f -"*) cat > /dev/null ;;
-	*"-f -"*) cat >> "$T/rules.nft" ;;
+	*"-c -f -"*)
+		# $T/reject_remote makes nft reject any ruleset that carries remote rules
+		rules=$(cat)
+		[[ ! -f "$T/reject_remote" || "$rules" != *coturn-deputy\ r* ]] || { echo "Error: stub rejects the remote half" >&2; exit 1; } ;;
+	*"-f -"*) cat >> "$T/rules.nft"; : > "$T/loaded" ;;
 	*"list chain"*) [[ -f "$T/chain" ]] && cat "$T/chain" || exit 1 ;;
 	*"list table inet coturn_deputy_guard"*) [[ -f "$T/legacy" ]] || exit 1 ;;
+	*"list table inet coturn_self_relay_guard"*) [[ -f "$T/loaded" ]] || exit 1 ;;
+	*"delete table inet coturn_self_relay_guard"*) rm -f "$T/loaded" ;;
 esac
 exit 0
 EOF
@@ -131,9 +144,9 @@ comment "coturn self-relay guard"' ]
 	run guard render
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"meta skuid 58731 ip daddr { 198.51.100.10, 198.51.100.11 } meta l4proto udp udp dport { 443, 51823 } counter drop comment \"coturn-deputy r2 "* ]]
-	[[ "$output" == *"meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } meta l4proto udp udp dport 49152-49999 counter accept comment \"coturn-deputy r3 "* ]]
-	[[ "$output" == *"meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } counter drop comment \"coturn-deputy r4 "* ]]
-	[[ "$output" == *"meta skuid 58731 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } ip daddr != 10.0.1.44 counter drop"* ]] \
+	[[ "$output" == *"meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local meta l4proto udp udp dport 49152-49999 counter accept comment \"coturn-deputy r3 "* ]]
+	[[ "$output" == *"meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local counter drop comment \"coturn-deputy r4 "* ]]
+	[[ "$output" == *"meta skuid 58731 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } ip daddr != 10.0.1.44 counter drop"* ]] \
 		|| { echo "$output"; return 1; }
 }
 
@@ -185,16 +198,19 @@ comment "coturn self-relay guard"' ]
 	[ "$(grep -c 'nft -c -f -' "$T/nft.log")" -eq 1 ]
 }
 
-# --- strict validation: refuse with FILE:LINE, load nothing --------------------------
+# --- strict validation: FILE:LINE, remote half NOT applied, local half still loaded ----
 
-refuses() { # refuses 'file content' 'expected substring'
+# refuses 'file content' 'expected substring': apply exits non-zero and says why, loads NO
+# remote rule and never touches the legacy table, but the LOCAL guard is loaded anyway.
+refuses() {
 	printf '%b' "$1" > "$DEPUTY"
 	run guard apply
 	[ "$status" -ne 0 ]
 	[[ "$output" == *"$2"* ]] || { echo "wanted '$2' in: $output"; return 1; }
-	[ ! -s "$T/rules.nft" ]
-	[ ! -s "$T/sysctl.log" ]
-	[ "$(grep -c -e '-f -' "$T/nft.log")" -eq 0 ]
+	rules=$(cat "$T/rules.nft")
+	[[ "$rules" != *coturn-deputy* ]]
+	[[ "$rules" != *coturn_deputy_guard* ]]
+	[[ "$rules" == *'comment "coturn self-relay guard"'* ]]
 }
 
 @test "invalid data file: bad octet is refused with its line number, nothing loaded" {
@@ -224,6 +240,15 @@ refuses() { # refuses 'file content' 'expected substring'
 @test "invalid data file: a glob or injected nft text in a value is refused, never rendered" {
 	refuses 'DENY_V4=198.51.100.10; accept\nDENY_UDP_PORTS=443\n' 'coturn-deputy.conf:1: DENY_V4'
 }
+@test "invalid data file: FOO= is an unknown key, not an empty value" {
+	refuses 'DENY_V4=198.51.100.10\nDENY_UDP_PORTS=443\nFOO=\n' 'coturn-deputy.conf:3: unknown key'
+}
+@test "invalid data file: a file with no keys is refused (it would delete the legacy table and guard nothing)" {
+	refuses '# nothing here\n\n' 'no DENY_V4 / DENY_UDP_PORTS / SELF_PUBLIC_V4 line'
+}
+@test "invalid data file: DENY_UDP_PORTS without DENY_V4 is refused" {
+	refuses 'DENY_UDP_PORTS=443\n' 'must be set together'
+}
 @test "invalid data file: DENY_V4 without DENY_UDP_PORTS is refused" {
 	refuses 'DENY_V4=198.51.100.10\n' 'must be set together'
 }
@@ -236,7 +261,7 @@ in_force_chain() { write_deputy; guard render > "$T/chain"; }
 	in_force_chain
 	run guard status
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
-	[[ "$output" == *"remote half: in force"* ]]
+	[[ "$output" == *"remote half: in force (rules r2 r3 r4 r5;"* ]]
 }
 
 @test "status DRIFTED: a remote rule is missing from the loaded chain" {
@@ -288,4 +313,141 @@ in_force_chain() { write_deputy; guard render > "$T/chain"; }
 	run guard status
 	[ "$status" -ne 0 ]
 	[[ "$output" == *"coturn-deputy.conf:1:"* ]]
+}
+
+# --- the remote half never costs the local half (selfheal restart = remove + apply) ---
+
+local_only_loaded() { # the last load carried the local rules and nothing remote
+	rules=$(cat "$T/rules.nft")
+	[[ "$rules" == *'comment "coturn self-relay guard"'* ]]
+	[[ "$rules" == *"ct direction reply"* ]]
+	[[ "$rules" != *coturn-deputy* ]]
+	[[ "$rules" != *coturn_deputy_guard* ]]
+}
+
+@test "invalid data file + restart (remove, then apply): the LOCAL guard is loaded, the unit fails" {
+	write_deputy
+	run guard apply
+	[ "$status" -eq 0 ]
+	[ -f "$T/loaded" ]
+	: > "$T/rules.nft"; : > "$T/nft.log"
+	printf 'DENY_V4=nope\n' > "$DEPUTY"
+	run guard remove            # ExecStop of the restart
+	[ ! -f "$T/loaded" ]
+	run guard apply             # ExecStart of the restart
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"coturn-deputy.conf:1:"* ]]
+	[ -f "$T/loaded" ] || { echo "no table loaded after the restart: coturn would run unguarded"; return 1; }
+	local_only_loaded
+}
+
+@test "invalid data file on a reload: the loaded table (last good remote rules) is left untouched" {
+	write_deputy
+	run guard apply
+	[ "$status" -eq 0 ]
+	: > "$T/rules.nft"; : > "$T/nft.log"
+	printf 'DENY_V4=nope\n' > "$DEPUTY"
+	run guard apply
+	[ "$status" -ne 0 ]
+	[ ! -s "$T/rules.nft" ]
+	[ "$(grep -c 'nft -f -' "$T/nft.log")" -eq 0 ]
+}
+
+@test "nft rejects the remote half (parser accepted it): local-only is loaded, legacy table kept, unit fails" {
+	write_deputy
+	: > "$T/legacy"; : > "$T/reject_remote"
+	run guard apply
+	[ "$status" -ne 0 ]
+	[[ "$output" == *"nft rejected the ruleset with the remote half"* ]]
+	[ -f "$T/loaded" ]
+	local_only_loaded
+	[ "$(grep -c 'nft -c -f -' "$T/nft.log")" -eq 2 ]
+}
+
+@test "nft rejects the remote half on a reload: the loaded table is left untouched" {
+	write_deputy
+	run guard apply
+	[ "$status" -eq 0 ]
+	: > "$T/rules.nft"; : > "$T/nft.log"; : > "$T/reject_remote"
+	run guard apply
+	[ "$status" -ne 0 ]
+	[ ! -s "$T/rules.nft" ]
+}
+
+@test "apply logs the active rule ids and whether the legacy table existed" {
+	write_deputy
+	run guard apply
+	[[ "$output" == *"rules r2 r3 r4 r5;"* ]]
+	[[ "$output" == *"legacy table inet coturn_deputy_guard not present"* ]]
+	: > "$T/legacy"
+	run guard apply
+	[[ "$output" == *"legacy table inet coturn_deputy_guard removed"* ]]
+}
+
+# --- public-NIC edges: the SFU hairpin to PUBLIC:sfu_port must still reach the shipped accept ---
+
+@test "public-NIC edge: r3/r4 only match NON-local public addresses, so PUBLIC:sfu_port falls through to the SFU accept" {
+	printf 'SELF_PUBLIC_V4=203.0.113.5\n' > "$DEPUTY"
+	run guard render
+	[ "$status" -eq 0 ]
+	r3=$(grep 'coturn-deputy r3 ' <<<"$output")
+	r4=$(grep 'coturn-deputy r4 ' <<<"$output")
+	[[ "$r3" == *"fib daddr type != local"* ]]
+	[[ "$r4" == *"fib daddr type != local"* ]]
+	sfu=$(grep 'relay to co-located SFU media port' <<<"$output")
+	[[ "$sfu" == *"fib daddr type local"*"udp dport 9100 counter accept"* ]]
+	[[ "$sfu" != *"ip daddr"* ]]
+	l4=$(grep -n 'coturn-deputy r4 ' <<<"$output" | cut -d: -f1)
+	ls=$(grep -n 'relay to co-located SFU media port' <<<"$output" | cut -d: -f1)
+	[ "$l4" -lt "$ls" ]
+}
+
+# --- one source of truth: r5 == coturn.conf.tpl denied-peer-ip (IPv4) ---------------
+
+@test "r5 ranges are exactly the IPv4 denied-peer-ip ranges of coturn.conf.tpl" {
+	to_range() { awk 'function n(s,  a){split(s,a,"."); return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+		{ gsub(/ /, ""); if (index($0, "/")) { split($0, c, "/"); lo = n(c[1]); hi = lo + 2^(32-c[2]) - 1 }
+		  else { split($0, r, "-"); lo = n(r[1]); hi = n(r[2]) }
+		  printf "%.0f-%.0f\n", lo, hi }'; }
+	guard_ranges=$(sed -n 's/^readonly DEPUTY_PRIVATE_V4="\(.*\)"$/\1/p' "$GUARD" | tr ',' '\n' | to_range | sort)
+	tpl_ranges=$(sed -n 's/^denied-peer-ip=\([0-9.]*-[0-9.]*\)$/\1/p' "$REPO_ROOT/coturn.conf.tpl" | to_range | sort)
+	[ -n "$guard_ranges" ]
+	[ "$guard_ranges" = "$tpl_ranges" ] || { echo "guard: $guard_ranges"; echo "tpl: $tpl_ranges"; return 1; }
+}
+
+# --- status against what a REAL nft prints (captured, not rendered by the guard) ------
+
+fixture_chain() { # fixture_chain FILE [HASH] -> $T/chain with the content hash set to HASH (default: the guard's)
+	local h="${2:-}"
+	if [[ -z "$h" ]]; then h=$(guard render | grep -oE 'coturn-deputy r2 [0-9a-f]{12}'); h=${h##* }; fi
+	sed -E "s/(coturn-deputy r[0-9]+) [0-9a-f]{12}/\1 $h/" "$1" > "$T/chain"
+}
+real_setup() {
+	write_deputy
+	printf 'min-port=49152\nmax-port=49999\nexternal-ip=203.0.113.5/10.0.1.44\nallowed-peer-ip=10.0.1.44\n' > "$T/coturn.conf"
+}
+
+@test "status: in force against real nft list chain output (nft 1.0.6 and 1.1.6)" {
+	real_setup
+	for f in "$REPO_ROOT"/tests/fixtures/coturn-deputy-nft-list-chain-*.txt; do
+		fixture_chain "$f"
+		run guard status
+		[ "$status" -eq 0 ] || { echo "$f: $output"; return 1; }
+		[[ "$output" == *"remote half: in force"* ]]
+	done
+}
+
+@test "status DRIFTED against real nft list chain output: a rule deleted, and a stale hash" {
+	real_setup
+	for f in "$REPO_ROOT"/tests/fixtures/coturn-deputy-nft-list-chain-*.txt; do
+		fixture_chain "$f"
+		grep -v 'coturn-deputy r4' "$T/chain" > "$T/chain.new" && mv "$T/chain.new" "$T/chain"
+		run guard status
+		[ "$status" -ne 0 ]
+		[[ "$output" == *"remote half DRIFTED"* ]]
+		fixture_chain "$f" 000000000000
+		run guard status
+		[ "$status" -ne 0 ]
+		[[ "$output" == *"remote half DRIFTED"* ]]
+	done
 }

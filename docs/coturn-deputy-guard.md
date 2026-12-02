@@ -37,9 +37,16 @@ are the ones the guard already uses (`RELAY_MIN`-`RELAY_MAX`, and the address
 configured on a local interface).
 
 Validation is strict: an unknown or repeated key, an empty value, a malformed address (including
-leading zeros), an out-of-range or reversed port range, or one of `DENY_V4` / `DENY_UDP_PORTS`
-without the other makes `apply` stop with `FILE:LINE: reason` before touching anything, so the
-ruleset in the kernel is never half-loaded.
+leading zeros), an out-of-range or reversed port range, a file with no keys at all, or one of
+`DENY_V4` / `DENY_UDP_PORTS` without the other is an error reported as `FILE:LINE: reason`. The
+remote rules are never half-loaded, and an invalid file never costs the local guard:
+
+- table not loaded (boot, start, or the restart selfheal does, which runs `remove` first):
+  `apply` loads the **local** rules, leaves the legacy table alone, and exits non-zero;
+- table already loaded (a reload): it is left untouched, so the last good remote rules stay;
+- the same holds if nft itself rejects the remote rules (for example an older nft).
+
+In every case the unit shows as failed and `status` / check 22 stay red until the file is fixed.
 
 ## What gets loaded
 
@@ -50,11 +57,12 @@ relay address `10.0.1.44`, SFU port 7878):
 ```
 r2  ip daddr { 198.51.100.10, 198.51.100.11 } udp dport { 443, 51823 }            drop
 r1  ct direction reply                                                            accept
-r3  ip daddr { 203.0.113.5, 203.0.113.6 } udp dport 49152-49999                   accept
-r4  ip daddr { 203.0.113.5, 203.0.113.6 }                                         drop
+r3  ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local udp dport 49152-49999   accept
+r4  ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local                         drop
 r5  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-               172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15,
-               224.0.0.0/4, 240.0.0.0/4 } ip daddr != 10.0.1.44                   drop
+               172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15,
+               198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }
+               ip daddr != 10.0.1.44                                                      drop
     (then the shipped rules: SFU port accept, other local UDP drop)
 ```
 
@@ -65,8 +73,14 @@ packets toward the target. r2 drops them before r1 can. The order is asserted by
 `tests/test_coturn_deputy_guard.sh`.
 
 The remote rules sit before the SFU accept so that r4/r5 stay effective: the first terminal
-verdict in the chain wins. r5 exempts only this host's own relay address, which coturn's
-`allowed-peer-ip` also allows (same-edge relaying), and nothing else.
+verdict in the chain wins. r3 and r4 are limited to addresses that are **not** local
+(`fib daddr type != local`): that is the NAT'd-edge case. On a public-NIC edge the public address
+is local, so those packets fall through to the shipped local rules and the co-located SFU keeps
+receiving relayed media on its port. r5 exempts only this host's own relay address, which coturn's
+`allowed-peer-ip` also allows (same-edge relaying), and nothing else; its ranges are the IPv4
+`denied-peer-ip` ranges of `coturn.conf.tpl` (a test keeps the two equal), which include the
+documentation ranges, so the sample addresses in this page are placeholders, not usable
+public addresses.
 
 ## Operating it
 
@@ -75,7 +89,12 @@ verdict in the chain wins. r5 exempts only this host's own relay address, which 
   missing, reordered or stale (every remote rule carries a `coturn-deputy <rule> <hash>`
   comment, the hash covering the rendered rules), when rules are loaded but the file is gone,
   when the legacy table is still loaded, or when the file is invalid.
-- `selfheal` restarts the guard unit when `status` fails, which re-applies both halves.
+- `selfheal` restarts the guard unit when `status` fails, which re-applies both halves. A restart
+  runs `remove` first; with a valid file both halves come back, with an invalid one the local
+  half does (see above).
+- Rolling back to a guard older than this feature drops the remote half, and check 22 of that
+  older guard stays green. On an edge that uses the data file, do not roll back past this
+  version, or re-install the hand-made legacy table.
 - Edit the file, then `systemctl reload oxpulse-coturn-self-relay-guard.service` (or wait for
   selfheal). Remove the file and reload to turn the remote half off.
 
@@ -85,8 +104,10 @@ An edge that already runs a separate table `inet coturn_deputy_guard` (with its 
 
 1. Write `coturn-deputy.conf` from that table's sets (control-plane IPs and ports, own public
    IPs).
-2. Stop and disable the hand-installed unit so it does not recreate its table at boot.
-3. `systemctl reload oxpulse-coturn-self-relay-guard.service`. The first `apply` loads the remote
+2. `systemctl reload oxpulse-coturn-self-relay-guard.service`. The first `apply` loads the remote
    rules and deletes `inet coturn_deputy_guard` in the same transaction: there is no moment
    with neither guard, and the two never coexist.
-4. `oxpulse-partner-edge-coturn-guard status` must print `remote half: in force`.
+3. `oxpulse-partner-edge-coturn-guard status` must print `remote half: in force (rules r2 r3 r4
+   r5; ...)`. Only then stop the old unit: `systemctl disable --now <old unit>`, so it cannot
+   recreate its table at the next boot. (If it ever does, `status` reports the coexistence and
+   the next `apply` removes the legacy table again.)

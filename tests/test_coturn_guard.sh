@@ -753,13 +753,28 @@ sc=$(sync_with_systemctl_log 1)
 # with the capability, else via passwordless sudo (GitHub runners have it). Only a
 # pure capability error with no sudo available is a SKIP; anything else is a FAIL.
 if command -v nft >/dev/null 2>&1; then
-	"$REPO_ROOT/$GUARD" render > "$TMP/real.nft" 2>/dev/null
+	# Two renders, both against a fixture ETC_DIR so a host's real
+	# /etc/oxpulse-partner-edge/coturn-deputy.conf can neither break nor skew this check:
+	# the local half alone, and the local half plus the remote half from a sample file
+	# (RFC 5737 addresses). An EMPTY render is a failure, never a pass.
+	mkdir -p "$TMP/nftchk"
+	printf 'DENY_V4=198.51.100.10 198.51.100.11\nDENY_UDP_PORTS=443,51823\nSELF_PUBLIC_V4=203.0.113.5, 203.0.113.6\n' > "$TMP/nftchk/deputy.conf"
+	nft_render() { # nft_render DEPUTY_CONF_PATH OUTFILE
+		ETC_DIR="$TMP/nftchk" COTURN_CONF=/nonexistent DEPUTY_CONF="$1" SFU_UDP_PORT=7878 \
+			"$REPO_ROOT/$GUARD" render > "$2" 2>"$2.err"
+	}
 	nft_cmd=(nft)
 	if [[ $(id -u) -ne 0 ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then nft_cmd=(sudo -n nft); fi
-	if "${nft_cmd[@]}" -c -f "$TMP/real.nft" >"$TMP/nft.err" 2>&1; then pass "nft -c accepts the generated ruleset"
-	elif [[ ${nft_cmd[0]} == nft ]] && grep -qiE 'operation not permitted|permission denied|cache initialization' "$TMP/nft.err"; then
-		echo "SKIP: nft -c needs CAP_NET_ADMIN and no root/sudo here"
-	else fail "nft rejects the generated ruleset: $(cat "$TMP/nft.err")"; fi
+	for variant in "local half only:/nonexistent:real-local.nft" "local + remote half:$TMP/nftchk/deputy.conf:real-remote.nft"; do
+		label=${variant%%:*}; rest=${variant#*:}; dconf=${rest%%:*}; out="$TMP/${rest#*:}"
+		if ! nft_render "$dconf" "$out" || [[ ! -s $out ]]; then
+			fail "render produced no ruleset for nft -c ($label): $(cat "$out.err" 2>/dev/null)"; continue
+		fi
+		if "${nft_cmd[@]}" -c -f "$out" >"$TMP/nft.err" 2>&1; then pass "nft -c accepts the generated ruleset ($label)"
+		elif [[ ${nft_cmd[0]} == nft ]] && grep -qiE 'operation not permitted|permission denied|cache initialization' "$TMP/nft.err"; then
+			echo "SKIP: nft -c ($label) needs CAP_NET_ADMIN and no root/sudo here"
+		else fail "nft rejects the generated ruleset ($label): $(cat "$TMP/nft.err")"; fi
+	done
 else echo "SKIP: nft not installed — syntax checked by the live acceptance probe"; fi
 
 echo
