@@ -1,0 +1,12 @@
+table inet coturn_self_relay_guard {
+	chain output {
+		type filter hook output priority mangle; policy accept;
+		meta skuid 58731 ip daddr { 198.51.100.10, 198.51.100.11 } udp dport { 443, 51823 } counter packets 0 bytes 0 drop comment "coturn-deputy r2 6f6f1cf18772"
+		meta skuid 58731 ct direction reply counter packets 0 bytes 0 accept comment "replies to a TURN client on this host"
+		meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local udp dport 49152-49999 counter packets 0 bytes 0 accept comment "coturn-deputy r3 6f6f1cf18772"
+		meta skuid 58731 ip daddr { 203.0.113.5, 203.0.113.6 } fib daddr type != local counter packets 0 bytes 0 drop comment "coturn-deputy r4 6f6f1cf18772"
+		meta skuid 58731 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } ip daddr != 10.0.1.44 counter packets 0 bytes 0 drop comment "coturn-deputy r5 6f6f1cf18772"
+		meta skuid 58731 fib daddr type local udp dport 7878 counter packets 0 bytes 0 accept comment "relay to co-located SFU media port"
+		meta skuid 58731 fib daddr type local udp dport != 49152-49999 counter packets 0 bytes 0 drop comment "coturn self-relay guard"
+	}
+}

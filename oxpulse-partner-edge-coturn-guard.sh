@@ -52,6 +52,37 @@
 # a flow some local socket opened toward coturn first; a TURN credential holder
 # cannot make rpcbind (etc.) do that, and cannot forge it.
 #
+# REMOTE HALF (optional, host-local data file). The rules above only see LOCAL
+# destinations. A credential holder can also make coturn relay UDP to (a) the control
+# plane's AmneziaWG/tuic ports, which allowlist this edge's IP, (b) this edge's own
+# public addresses (not "local" behind NAT) and (c) private/CGNAT/loopback/link-local
+# ranges. When /etc/oxpulse-partner-edge/coturn-deputy.conf exists (DENY_V4,
+# DENY_UDP_PORTS, SELF_PUBLIC_V4 - see docs/coturn-deputy-guard.md) the SAME table also
+# carries, in this order, the rules below (ORDER MATTERS):
+#
+#   r2 ip daddr DENY_V4, udp dport DENY_UDP_PORTS -> drop   FIRST: must precede r1, else
+#                                                   a packet spoofed from the target's
+#                                                   port makes the relay flow a "ct
+#                                                   reply" and r1 would wave it out
+#   r1 ct direction reply                         -> accept  (the rule 1 above)
+#   r3 ip daddr SELF_PUBLIC_V4, fib daddr type != local, udp dport = relay range -> accept
+#   r4 ip daddr SELF_PUBLIC_V4, fib daddr type != local -> drop (own public addr, other ports)
+#      r3/r4 are for a NAT'd edge, where the public address is not local. On a public-NIC
+#      edge it IS local, and those packets fall through to the shipped local rules
+#      (so the co-located SFU hairpin to PUBLIC:sfu_port keeps working).
+#   r5 ip daddr private/reserved ranges, except this host's own relay address -> drop
+#
+# They sit BEFORE the SFU accept on purpose: an accept in an earlier rule of the same
+# chain ends evaluation, so r4/r5 must be reached first to stay effective. Absent file =
+# the remote half is off and the table is exactly the three rules above. `apply` loads
+# both halves in one `nft -f` transaction and, in that same transaction, removes the
+# hand-installed legacy table (inet coturn_deputy_guard) so two guards never coexist.
+# A data file that is invalid, or that nft rejects, never costs the local half: apply
+# loads the local rules anyway (or leaves a loaded table untouched), does NOT remove the
+# legacy table, and exits non-zero so the unit fails and check_22 stays red.
+# Every remote rule carries a comment `coturn-deputy <rule> <hash>`; the hash covers the
+# rendered rule set, so `status` detects a missing, reordered or stale rule.
+#
 # Not coupled to coturn.service/compose (no Requires=/BindsTo=): a coupling either
 # way breaks restarts and rollback. A missing table is made visible instead:
 # healthcheck.sh check_22_coturn_self_relay_guard calls `status`.
@@ -76,7 +107,7 @@
 #
 # Env (tests / operator overrides): SFU_UDP_PORT, ETC_DIR, SYSCTL_DIR, NFT,
 # SYSCTL_BIN, SS_BIN, IP_BIN, COMPOSE_FILE, COTURN_CONF, PROC_DIR, RESERVED_PORTS_FILE, PGREP_BIN, DOCKER_BIN,
-# FIREWALL_CMD, UFW_BIN, NFT_INSTALL=0 (do not try to install nftables).
+# FIREWALL_CMD, UFW_BIN, DEPUTY_CONF, NFT_INSTALL=0 (do not try to install nftables).
 set -euo pipefail
 
 # --- constants: single source of truth for the guard side ---------------------
@@ -89,6 +120,15 @@ readonly RELAY_MIN=49152
 readonly RELAY_MAX=49999
 readonly DEFAULT_SFU_UDP_PORT=7878
 readonly TABLE="coturn_self_relay_guard"
+# The hand-installed predecessor of the remote half (separate table). Removed by `apply`
+# in the same transaction that loads the remote rules.
+readonly LEGACY_DEPUTY_TABLE="coturn_deputy_guard"
+# Ranges coturn must never relay to (r5): the IPv4 ranges of denied-peer-ip in
+# coturn.conf.tpl, as CIDRs. This is the kernel-level backstop for coturn's own deny
+# check being bypassed (the way the own public address is: coturn denies after mapping).
+# tests/test_coturn_deputy_guard.sh fails if the two lists diverge.
+readonly DEPUTY_PRIVATE_V4="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4"
+readonly COMMENT_R1="replies to a TURN client on this host"
 # nf_conntrack_udp_timeout_stream 120 -> 180: the kernel default can lapse on the
 # low-rate edge<->edge cascade leg (2026-06-05 partner-edge relay-disconnect
 # research, fix #2). Shipped here because this is the file that owns the relay
@@ -106,6 +146,9 @@ SS_BIN="${SS_BIN:-ss}"
 COMPOSE_FILE="${COMPOSE_FILE:-${ETC_DIR}/oxpulse-partner-edge/docker-compose.yml}"
 SYSCTL_FILE="${SYSCTL_DIR}/99-oxpulse-coturn-relay-ports.conf"
 COTURN_CONF="${COTURN_CONF:-${ETC_DIR}/oxpulse-partner-edge/coturn.conf}"
+DEPUTY_CONF="${DEPUTY_CONF:-${ETC_DIR}/oxpulse-partner-edge/coturn-deputy.conf}"
+# Parsed remote-half inputs (parse_deputy_conf / deputy_finalize). DEPUTY_ON=0 = off.
+DEPUTY_ON=0 DEPUTY_DENY_V4="" DEPUTY_DENY_PORTS="" DEPUTY_SELF_V4="" DEPUTY_OWN="" DEPUTY_HASH=0
 PROC_DIR="${PROC_DIR:-/proc}"
 RESERVED_PORTS_FILE="${RESERVED_PORTS_FILE:-/proc/sys/net/ipv4/ip_local_reserved_ports}"
 PGREP_BIN="${PGREP_BIN:-pgrep}"
@@ -132,24 +175,149 @@ resolve_sfu_port() {
 	printf '%s' "$((10#$p))"
 }
 
+# --- remote half -------------------------------------------------------------------
+# valid_ipv4 ADDR - dotted quad, each octet 0-255, no leading zeros (inet_aton reads
+# 010 as octal; nft would not).
+valid_ipv4() {
+	local o
+	[[ "$1" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+	for o in ${1//./ }; do (( o <= 255 )) || return 1; done
+}
+# valid_port_spec SPEC - "N" or "LO-HI", 1..65535, LO <= HI.
+valid_port_spec() {
+	local lo hi
+	[[ "$1" =~ ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$ ]] || return 1
+	lo=${1%-*} hi=${1#*-}
+	(( lo <= 65535 && hi <= 65535 && lo <= hi ))
+}
+# parse_deputy_conf - read DEPUTY_CONF into the DEPUTY_* globals. The file is DATA:
+# never sourced. One `KEY=value` per line; blank lines and whole-line `#` comments are
+# ok; value = IPv4 literals / ports separated by spaces or commas (optionally in double
+# quotes). Strict: an unknown or repeated key, an empty value, a malformed token, or
+# DENY_V4 without DENY_UDP_PORTS (or the reverse) is an error naming FILE:LINE, rc 1,
+# and nothing is loaded. Absent file = off (rc 0).
+parse_deputy_conf() {
+	DEPUTY_ON=0 DEPUTY_DENY_V4="" DEPUTY_DENY_PORTS="" DEPUTY_SELF_V4=""
+	[[ -e "$DEPUTY_CONF" ]] || return 0
+	if [[ ! -f "$DEPUTY_CONF" || ! -r "$DEPUTY_CONF" ]]; then
+		echo "${DEPUTY_CONF}: not a readable regular file" >&2; return 1
+	fi
+	local n=0 line key val tok list bad
+	local -a toks
+	local seen_deny=0 seen_ports=0 seen_self=0
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		n=$((n + 1))
+		line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+		[[ -z "$line" || "$line" == \#* ]] && continue
+		if [[ ! "$line" =~ ^([A-Z0-9_]+)=(.*)$ ]]; then
+			echo "${DEPUTY_CONF}:${n}: expected KEY=value, got '${line}'" >&2; return 1
+		fi
+		key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+		case "$key" in
+			DENY_V4|DENY_UDP_PORTS|SELF_PUBLIC_V4) ;;
+			*) echo "${DEPUTY_CONF}:${n}: unknown key '${key}' (known: DENY_V4, DENY_UDP_PORTS, SELF_PUBLIC_V4)" >&2; return 1 ;;
+		esac
+		if [[ "$val" =~ ^\"(.*)\"$ ]]; then val="${BASH_REMATCH[1]}"; fi
+		val="${val//,/ }"
+		list="" bad=""
+		read -ra toks <<<"$val"   # not `for tok in $val`: a stray * must not glob
+		for tok in "${toks[@]}"; do
+			case "$key" in
+				DENY_V4|SELF_PUBLIC_V4) valid_ipv4 "$tok" || bad="not an IPv4 literal: '${tok}'" ;;
+				DENY_UDP_PORTS) valid_port_spec "$tok" || bad="not a port (1-65535) or LO-HI range: '${tok}'" ;;
+			esac
+			[[ -z "$bad" ]] || { echo "${DEPUTY_CONF}:${n}: ${key}: ${bad}" >&2; return 1; }
+			list+="${list:+, }${tok}"
+		done
+		[[ -n "$list" ]] || { echo "${DEPUTY_CONF}:${n}: ${key} has an empty value (remove the line instead)" >&2; return 1; }
+		case "$key" in
+			DENY_V4)        (( seen_deny++ ))  && { echo "${DEPUTY_CONF}:${n}: DENY_V4 given twice" >&2; return 1; };        DEPUTY_DENY_V4="$list" ;;
+			DENY_UDP_PORTS) (( seen_ports++ )) && { echo "${DEPUTY_CONF}:${n}: DENY_UDP_PORTS given twice" >&2; return 1; }; DEPUTY_DENY_PORTS="$list" ;;
+			SELF_PUBLIC_V4) (( seen_self++ ))  && { echo "${DEPUTY_CONF}:${n}: SELF_PUBLIC_V4 given twice" >&2; return 1; };  DEPUTY_SELF_V4="$list" ;;
+		esac
+	done < "$DEPUTY_CONF"
+	if [[ -n "$DEPUTY_DENY_V4" && -z "$DEPUTY_DENY_PORTS" ]] || [[ -z "$DEPUTY_DENY_V4" && -n "$DEPUTY_DENY_PORTS" ]]; then
+		echo "${DEPUTY_CONF}: DENY_V4 and DENY_UDP_PORTS must be set together (r2 needs both)" >&2; return 1
+	fi
+	if (( seen_deny + seen_ports + seen_self == 0 )); then
+		echo "${DEPUTY_CONF}: no DENY_V4 / DENY_UDP_PORTS / SELF_PUBLIC_V4 line - an empty file would load the remote half with nothing to guard (remove the file to turn it off)" >&2; return 1
+	fi
+	DEPUTY_ON=1
+}
+# This host's own relay address for the r5 exception: the one allowed-peer-ip address,
+# derived exactly as migrate_conf/status derive it (conf_own_addr), and only if it is an
+# IPv4 configured on a local interface (a stale one would exempt a REMOTE host).
+deputy_own_addr() {
+	local own; own=$(conf_own_addr "$COTURN_CONF")
+	if [[ -n "$own" ]] && valid_ipv4 "$own" && addr_is_local "$own"; then printf '%s' "$own"; fi
+}
+# One remote rule line: _deputy_rule ID MATCH VERDICT.
+_deputy_rule() {
+	printf '    meta skuid %s %s counter %s comment "coturn-deputy %s %s"\n' \
+		"$COTURN_UID" "$2" "$3" "$1" "$DEPUTY_HASH"
+}
+# r2: must be rendered BEFORE the reply-accept rule (see the header).
+deputy_head_rules() {
+	[[ -n "$DEPUTY_DENY_V4" ]] || return 0
+	_deputy_rule r2 "ip daddr { ${DEPUTY_DENY_V4} } meta l4proto udp udp dport { ${DEPUTY_DENY_PORTS} }" drop
+}
+deputy_tail_rules() {
+	local exc=""
+	if [[ -n "$DEPUTY_SELF_V4" ]]; then
+		# `fib daddr type != local`: on a public-NIC edge the public address IS local, and
+		# those packets belong to the shipped local rules (relay range, the SFU hairpin).
+		# r3/r4 only act where the public address is NOT local (a NAT'd edge).
+		_deputy_rule r3 "ip daddr { ${DEPUTY_SELF_V4} } fib daddr type != local meta l4proto udp udp dport ${RELAY_MIN}-${RELAY_MAX}" accept
+		_deputy_rule r4 "ip daddr { ${DEPUTY_SELF_V4} } fib daddr type != local" drop
+	fi
+	[[ -z "$DEPUTY_OWN" ]] || exc=" ip daddr != ${DEPUTY_OWN}"
+	_deputy_rule r5 "ip daddr { ${DEPUTY_PRIVATE_V4} }${exc}" drop
+}
+# deputy_rule_ids - the remote rule ids this data file renders, e.g. "r2 r3 r4 r5".
+deputy_rule_ids() {
+	{ deputy_head_rules; deputy_tail_rules; } | sed -nE 's/.*comment "coturn-deputy (r[0-9]+) .*/\1/p' | tr '\n' ' ' | sed 's/ $//'
+}
+# deputy_finalize - after the conf is migrated: own address + the content hash that the
+# rule comments carry (sha256 of the rules rendered with hash 0, first 12 hex).
+deputy_finalize() {
+	(( DEPUTY_ON )) || return 0
+	DEPUTY_OWN=$(deputy_own_addr) DEPUTY_HASH=0
+	DEPUTY_HASH=$(printf '%s\n%s\n' "$(deputy_head_rules)" "$(deputy_tail_rules)" | sha256sum | cut -c1-12)
+}
+
 # The ruleset. One `nft -f` transaction: the delete+create preamble makes a
-# reload replace the table atomically, with no window where it is absent.
+# reload replace the table atomically, with no window where it is absent. With the
+# remote half on, the legacy table is created-if-absent and deleted in the SAME
+# transaction (no window with neither guard, never both).
 render_ruleset() {
 	local sfu_port="$1"
 	cat <<EOF
 table inet ${TABLE}
 delete table inet ${TABLE}
+EOF
+	if (( DEPUTY_ON )); then
+		cat <<EOF
+table inet ${LEGACY_DEPUTY_TABLE}
+delete table inet ${LEGACY_DEPUTY_TABLE}
+EOF
+	fi
+	cat <<EOF
 table inet ${TABLE} {
   chain output {
     type filter hook output priority mangle; policy accept;
-    meta skuid ${COTURN_UID} ct direction reply counter accept comment "replies to a TURN client on this host"
+EOF
+	if (( DEPUTY_ON )); then deputy_head_rules; fi
+	cat <<EOF
+    meta skuid ${COTURN_UID} ct direction reply counter accept comment "${COMMENT_R1}"
+EOF
+	if (( DEPUTY_ON )); then deputy_tail_rules; fi
+	cat <<EOF
     meta skuid ${COTURN_UID} fib daddr type local meta l4proto udp udp dport ${sfu_port} counter accept comment "relay to co-located SFU media port"
     meta skuid ${COTURN_UID} fib daddr type local meta l4proto udp udp dport != ${RELAY_MIN}-${RELAY_MAX} counter drop comment "coturn self-relay guard"
   }
 }
 EOF
 }
-
 render_sysctl() {
 	cat <<EOF
 # Managed by oxpulse-partner-edge-coturn-guard — do not edit.
@@ -484,14 +652,40 @@ cmd_firewall_sync() {
 
 cmd_apply() {
 	local sfu_port; sfu_port=$(resolve_sfu_port)
+	# The remote half is optional and must never cost the local half. A data file that
+	# fails validation (FILE:LINE on stderr) or that nft rejects makes the remote half
+	# UNUSABLE, not the whole apply: the local rules still load (restart = ExecStop
+	# deletes the table, so a dying apply would leave coturn with no guard at all), the
+	# loaded table is left untouched on a reload (last good remote rules stay), the
+	# legacy table is NOT removed, and apply exits non-zero at the end so the unit
+	# fails and check_22 stays red until the file is fixed.
+	local remote_failed=0
+	if ! parse_deputy_conf; then
+		remote_failed=1
+		warn "invalid ${DEPUTY_CONF}: remote half NOT applied (local guard still loaded)"
+	fi
 	ensure_nft
 	# conf first: a guard that already drops relays outside the range must never
 	# meet a coturn still allocating in the old 49152-65535.
 	migrate_conf || true
+	deputy_finalize   # own relay address is read from the (just migrated) conf
 	local rules; rules=$(render_ruleset "$sfu_port")
 	# Validate first so a bad ruleset fails the unit without touching a loaded table.
-	printf '%s\n' "$rules" | "$NFT" -c -f - || die "nft rejected the generated ruleset; nothing changed"
-	printf '%s\n' "$rules" | "$NFT" -f - || die "nft failed to load the ruleset"
+	if ! printf '%s\n' "$rules" | "$NFT" -c -f -; then
+		(( DEPUTY_ON )) || die "nft rejected the generated ruleset; nothing changed"
+		remote_failed=1
+		warn "nft rejected the ruleset with the remote half (${DEPUTY_CONF}): remote half NOT applied (local guard still loaded)"
+		DEPUTY_ON=0
+		rules=$(render_ruleset "$sfu_port")
+		printf '%s\n' "$rules" | "$NFT" -c -f - || die "nft rejected the generated ruleset; nothing changed"
+	fi
+	local legacy_present=0
+	if (( DEPUTY_ON )) && "$NFT" list table inet "${LEGACY_DEPUTY_TABLE}" >/dev/null 2>&1; then legacy_present=1; fi
+	if (( remote_failed )) && "$NFT" list table inet "${TABLE}" >/dev/null 2>&1; then
+		warn "table inet ${TABLE} is already loaded: leaving it untouched (last good rules stay)"
+	else
+		printf '%s\n' "$rules" | "$NFT" -f - || die "nft failed to load the ruleset"
+	fi
 
 	install -d -m 0755 "$SYSCTL_DIR"
 	local tmp; tmp=$(mktemp "${SYSCTL_FILE}.XXXXXX")
@@ -514,7 +708,14 @@ cmd_apply() {
 	# (it stays visible: warn above + `status` / check_22 (d) while the range is missing).
 	cmd_firewall_sync || warn "relay firewall range not in force (see above); guard status (check_22) reports it until fixed"
 	[[ "$CONF_CHANGED" = 1 ]] && restart_coturn
-	log "applied: table inet ${TABLE} (uid ${COTURN_UID}, sfu udp ${sfu_port}, relay ${RELAY_MIN}-${RELAY_MAX})"
+	local remote="off (no ${DEPUTY_CONF})"
+	if (( remote_failed )); then
+		remote="FAILED (${DEPUTY_CONF} unusable)"
+	elif (( DEPUTY_ON )); then
+		remote="on (rules $(deputy_rule_ids); hash ${DEPUTY_HASH}; legacy table inet ${LEGACY_DEPUTY_TABLE} $( (( legacy_present )) && echo removed || echo "not present"))"
+	fi
+	log "applied: table inet ${TABLE} (uid ${COTURN_UID}, sfu udp ${sfu_port}, relay ${RELAY_MIN}-${RELAY_MAX}, remote half ${remote})"
+	return "$remote_failed"
 }
 
 cmd_remove() {
@@ -538,8 +739,37 @@ relay_firewall_in_force() {
 	return 0
 }
 
+# deputy_status CHAIN - CHAIN is `nft list chain` output. Prints one line on stdout.
+# off     : no data file and no remote rule loaded (rc 0)
+# in force: the loaded remote rules are exactly the ones the data file renders to, in
+#           order (r2 before r1), and the legacy table is gone (rc 0)
+# drifted : anything else - file present but a rule missing/stale/reordered, rules
+#           loaded with the file gone, legacy table still loaded, or an invalid file (rc 1)
+deputy_status() {
+	local chain="$1" want have
+	parse_deputy_conf || return 1
+	have=$(grep -oE 'comment "(coturn-deputy [^"]*|'"${COMMENT_R1}"')"' <<<"$chain" || true)
+	if (( ! DEPUTY_ON )); then
+		if grep -qF 'comment "coturn-deputy ' <<<"$chain"; then
+			echo "remote half DRIFTED: deputy rules are loaded but ${DEPUTY_CONF} is absent (apply removes them)" >&2; return 1
+		fi
+		echo "remote half: off (no ${DEPUTY_CONF})"; return 0
+	fi
+	deputy_finalize
+	want=$(render_ruleset "$(resolve_sfu_port)" | grep -oE 'comment "(coturn-deputy [^"]*|'"${COMMENT_R1}"')"' || true)
+	if [[ "$have" != "$want" ]]; then
+		echo "remote half DRIFTED: loaded rule comments differ from what ${DEPUTY_CONF} renders to (rule missing, stale, or r2 not before r1); loaded: $(tr '\n' ' ' <<<"$have") expected: $(tr '\n' ' ' <<<"$want")" >&2
+		return 1
+	fi
+	if "$NFT" list table inet "${LEGACY_DEPUTY_TABLE}" >/dev/null 2>&1; then
+		echo "remote half DRIFTED: legacy table inet ${LEGACY_DEPUTY_TABLE} is still loaded next to inet ${TABLE} (apply removes it)" >&2; return 1
+	fi
+	echo "remote half: in force (rules $(deputy_rule_ids); hash ${DEPUTY_HASH})"
+}
+
 # Exit 0 iff the guard is in force: table loaded with the drop rule for the
-# fixed uid, and the relay range reserved. Silent on success (healthcheck probe).
+# fixed uid, and the relay range reserved. Failures are explained on stderr; success
+# prints one line about the remote half on stdout (the healthcheck probes discard it).
 cmd_status() {
 	local chain reserved pid uid_line f
 	command -v "$NFT" >/dev/null 2>&1 || { echo "nft missing" >&2; return 1; }
@@ -547,6 +777,8 @@ cmd_status() {
 		|| { echo "table inet ${TABLE} not loaded" >&2; return 1; }
 	grep -q "meta skuid ${COTURN_UID} .*drop" <<<"$chain" \
 		|| { echo "table inet ${TABLE} has no drop rule for uid ${COTURN_UID}" >&2; return 1; }
+	# (e) the remote half (coturn-deputy.conf): in force / off / drifted.
+	deputy_status "$chain" || return 1
 	reserved=$(cat "$RESERVED_PORTS_FILE" 2>/dev/null || true)
 	reserved_covers_relay "$reserved" \
 		|| { echo "relay range ${RELAY_MIN}-${RELAY_MAX} not reserved (got '${reserved}')" >&2; return 1; }
@@ -610,6 +842,6 @@ case "${1:-apply}" in
 	firewall-sync) cmd_firewall_sync ;;
 	migrate-conf) migrate_conf ;;                     # test seam: conf migration only
 	merge-ports) merge_ports "${2:-}" ;;                # test seam: pure
-	render) render_ruleset "$(resolve_sfu_port)" ;;   # test / review seam: no side effects
+	render) parse_deputy_conf || exit 1; deputy_finalize; render_ruleset "$(resolve_sfu_port)" ;;   # test / review seam: no side effects
 	*) echo "usage: ${0##*/} [apply|remove|status|render|firewall-sync|migrate-conf|merge-ports LIST]" >&2; exit 2 ;;
 esac

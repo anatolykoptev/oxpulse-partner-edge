@@ -262,6 +262,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 - [Hosting requirements](docs/HOSTING_REQUIREMENTS.md) — read before installing
 - [AWG param invariant](docs/AWG_PARAM_INVARIANT.md) — the mesh data-plane constraint
+- [coturn deputy guard](docs/coturn-deputy-guard.md) — optional host-local rules that stop coturn relaying to the control plane, the edge's own public IPs and private ranges
 - [Roadmap](docs/ROADMAP.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Threat model](docs/THREAT-MODEL.md)
