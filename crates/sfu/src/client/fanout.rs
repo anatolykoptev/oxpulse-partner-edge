@@ -92,6 +92,22 @@ impl Client {
         next
     }
 
+    /// Whether the last emitted pacer tier says video is currently not
+    /// flowing. `AudioNormal` / `AudioLow` are the two suspend tiers;
+    /// `None` (boot) and `VideoMax` mean video is active. Derived from
+    /// `last_emitted_tier` — the same single tier state the registry
+    /// updates on the tick that emits a transition — rather than a second
+    /// hand-kept boolean.
+    pub(crate) fn is_video_suspended(&self) -> bool {
+        matches!(
+            self.last_emitted_tier.as_ref(),
+            Some(
+                crate::propagate::SuspendTier::AudioNormal
+                    | crate::propagate::SuspendTier::AudioLow
+            )
+        )
+    }
+
     /// Consult the per-client [`oxpulse_sfu_kit::SubscriberPacer`] for the
     /// simulcast tier this subscriber should receive, given the latest BWE
     /// estimate. Updates `self.desired_layer` in place (no SDP renegotiation).

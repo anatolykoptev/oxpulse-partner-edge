@@ -274,9 +274,9 @@ impl Registry {
             // loss burst forces a spurious SuspendVideo. Gate the FSM-
             // advancing call at most once per PACER_MIN_TICK_INTERVAL (100ms)
             // per subscriber; a throttled tick keeps last tick's chosen layer
-            // and skips straight to the metrics snapshot below, so gauges
-            // stay fresh even on a throttled pass. Behind SFU_PACER_FLOOR,
-            // default off (see `crate::pacer_floor`).
+            // while video is active, and skips straight to the metrics snapshot
+            // below, so gauges stay fresh even on a throttled pass. Behind
+            // SFU_PACER_FLOOR, default off (see `crate::pacer_floor`).
             //
             // G3 P3b: the BWE temporal-cap's ≥100ms floor shares the SAME
             // `pacer_tick_ready` call — `tick_ready` is computed once per
@@ -294,7 +294,11 @@ impl Registry {
                     .pacer_tick_throttled_total
                     .with_label_values(&[&peer_label])
                     .inc();
-                Some(client.desired_layer)
+                if client.is_video_suspended() {
+                    None
+                } else {
+                    Some(client.desired_layer)
+                }
             } else {
                 // GoogCC is now embedded in BandwidthEstimator::PerSubscriber and
                 // applied as a ceiling inside combined_bps() → estimate_with_term().
