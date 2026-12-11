@@ -5,6 +5,13 @@ All notable changes to oxpulse-partner-edge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.45](https://github.com/anatolykoptev/oxpulse-partner-edge/compare/v0.16.44...v0.16.45) (2026-12-11)
+
+
+### Bug Fixes
+
+* **sfu:** no phantom pacer_layer_total on a throttled tick while video is suspended ([#732](https://github.com/anatolykoptev/oxpulse-partner-edge/issues/732)) ([99bcaa3](https://github.com/anatolykoptev/oxpulse-partner-edge/commit/99bcaa35d6dd049b44f1b4dba861a48ce1582a8e))
+
 ## [0.16.44](https://github.com/anatolykoptev/oxpulse-partner-edge/compare/v0.16.43...v0.16.44) (2026-12-02)
 
 
