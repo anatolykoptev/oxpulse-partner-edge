@@ -95,19 +95,34 @@
 #     the old allowed-peer-ip under a guard that would drop its relays; coturn is
 #     restarted only if the file actually changed;
 #   * reserves the relay range (merged into whatever is already reserved) and
-#     writes the sysctl.d file (our range only);
+#     writes the sysctl.d file (our range only, plus the host's own service ports
+#     when HOST PORTS below is in use);
 #   * makes the firewall (firewalld / ufw) allow exactly the conf's relay range and
 #     retires the legacy 49152-65535/udp allowance - removing it FIRST under firewalld
 #     (which coalesces, see fw_converge_firewalld) and restoring it if the narrow
 #     range does not end up in force. `firewall-sync` runs just this step.
 #
+# HOST PORTS (optional, host-local data file). net.ipv4.ip_local_reserved_ports is ONE
+# kernel value per host, and this script's sysctl.d file sets it, so a host that also
+# runs its own fixed-port services (a reverse proxy on 127.0.0.1:8080, a database
+# publish, ...) cannot reserve them with a second sysctl.d file: whichever file sorts
+# last wins at boot. Instead it lists them in /etc/oxpulse-partner-edge/host-reserved-ports.conf
+# and this script reserves them together with the relay range, in the same sysctl.d
+# line and the same live `sysctl -w`. The file is DATA, never sourced: ports or LO-HI
+# ranges separated by spaces or commas, any number per line, `#` starts a comment
+# (whole line or trailing, e.g. `8080  # reverse proxy`). Strict: a malformed token or
+# a port inside the relay range is an error naming FILE:LINE. An invalid file never
+# costs the relay reservation: apply reserves the relay range alone, exits non-zero,
+# and `status` stays red until the file is fixed. Absent file = exactly the behaviour
+# without this feature (the sysctl.d file carries the relay range only).
+#
 # `status` is the single definition of "in force" (healthcheck + selfheal): the
-# rule set, the reservation, the RUNNING turnserver's uid, the deployed conf's
-# range, and no foreign UDP socket inside the relay range.
+# rule set, the reservation (relay range and host ports), the RUNNING turnserver's uid,
+# the deployed conf's range, and no foreign UDP socket inside the relay range.
 #
 # Env (tests / operator overrides): SFU_UDP_PORT, ETC_DIR, SYSCTL_DIR, NFT,
 # SYSCTL_BIN, SS_BIN, IP_BIN, COMPOSE_FILE, COTURN_CONF, PROC_DIR, RESERVED_PORTS_FILE, PGREP_BIN, DOCKER_BIN,
-# FIREWALL_CMD, UFW_BIN, DEPUTY_CONF, NFT_INSTALL=0 (do not try to install nftables).
+# FIREWALL_CMD, UFW_BIN, DEPUTY_CONF, HOST_PORTS_CONF, NFT_INSTALL=0 (do not try to install nftables).
 set -euo pipefail
 
 # --- constants: single source of truth for the guard side ---------------------
@@ -147,6 +162,9 @@ COMPOSE_FILE="${COMPOSE_FILE:-${ETC_DIR}/oxpulse-partner-edge/docker-compose.yml
 SYSCTL_FILE="${SYSCTL_DIR}/99-oxpulse-coturn-relay-ports.conf"
 COTURN_CONF="${COTURN_CONF:-${ETC_DIR}/oxpulse-partner-edge/coturn.conf}"
 DEPUTY_CONF="${DEPUTY_CONF:-${ETC_DIR}/oxpulse-partner-edge/coturn-deputy.conf}"
+HOST_PORTS_CONF="${HOST_PORTS_CONF:-${ETC_DIR}/oxpulse-partner-edge/host-reserved-ports.conf}"
+# Parsed host service ports (parse_host_ports): "a,b-c,..." or empty.
+HOST_PORTS=""
 # Parsed remote-half inputs (parse_deputy_conf / deputy_finalize). DEPUTY_ON=0 = off.
 DEPUTY_ON=0 DEPUTY_DENY_V4="" DEPUTY_DENY_PORTS="" DEPUTY_SELF_V4="" DEPUTY_OWN="" DEPUTY_HASH=0
 PROC_DIR="${PROC_DIR:-/proc}"
@@ -189,6 +207,33 @@ valid_port_spec() {
 	[[ "$1" =~ ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$ ]] || return 1
 	lo=${1%-*} hi=${1#*-}
 	(( lo <= 65535 && hi <= 65535 && lo <= hi ))
+}
+# parse_host_ports - read HOST_PORTS_CONF into HOST_PORTS ("a,b-c,..."). DATA, never
+# sourced: ports / LO-HI ranges separated by spaces or commas, `#` starts a comment.
+# A malformed token, or one that overlaps the relay range (a service there would be
+# reachable through the guard's relay allowance), is an error naming FILE:LINE, rc 1,
+# HOST_PORTS left empty. Absent file = no host ports (rc 0).
+parse_host_ports() {
+	HOST_PORTS=""
+	[[ -e "$HOST_PORTS_CONF" ]] || return 0
+	if [[ ! -f "$HOST_PORTS_CONF" || ! -r "$HOST_PORTS_CONF" ]]; then
+		echo "${HOST_PORTS_CONF}: not a readable regular file" >&2; return 1
+	fi
+	local n=0 line tok list=""
+	local -a toks
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		n=$((n + 1))
+		line="${line%%#*}"; line="${line//,/ }"
+		read -ra toks <<<"$line"   # not `for tok in $line`: a stray * must not glob
+		for tok in "${toks[@]}"; do
+			valid_port_spec "$tok" \
+				|| { echo "${HOST_PORTS_CONF}:${n}: not a port (1-65535) or LO-HI range: '${tok}'" >&2; return 1; }
+			(( ${tok#*-} < RELAY_MIN || ${tok%-*} > RELAY_MAX )) \
+				|| { echo "${HOST_PORTS_CONF}:${n}: '${tok}' overlaps the relay range ${RELAY_MIN}-${RELAY_MAX}" >&2; return 1; }
+			list+="${list:+,}${tok}"
+		done
+	done < "$HOST_PORTS_CONF"
+	HOST_PORTS="$list"
 }
 # parse_deputy_conf - read DEPUTY_CONF into the DEPUTY_* globals. The file is DATA:
 # never sourced. One `KEY=value` per line; blank lines and whole-line `#` comments are
@@ -319,6 +364,8 @@ EOF
 EOF
 }
 render_sysctl() {
+	local host_note=""
+	[[ -z "$HOST_PORTS" ]] || host_note=$'\n'"# Also reserves this host's own service ports, listed in ${HOST_PORTS_CONF}"$'\n'"# (the kernel holds one value per host, so they share this one line)."
 	cat <<EOF
 # Managed by oxpulse-partner-edge-coturn-guard — do not edit.
 # Keeps coturn's relay range (min-port/max-port in coturn.conf) out of the kernel's
@@ -327,8 +374,8 @@ render_sysctl() {
 # Pairs with the nft table ${TABLE}, which lets coturn send to local addresses only
 # inside this range (plus the SFU port): the reservation is what makes "inside this
 # range" mean "a relay socket". An explicit bind() to a reserved port still works,
-# which is how coturn takes its relay ports.
-net.ipv4.ip_local_reserved_ports = ${RELAY_MIN}-${RELAY_MAX}
+# which is how coturn takes its relay ports.${host_note}
+net.ipv4.ip_local_reserved_ports = $(merge_ports "")
 # Edge<->edge cascade relay can idle past the 120s default (see the script header).
 net.netfilter.nf_conntrack_udp_timeout_stream = ${CONNTRACK_UDP_STREAM_TIMEOUT}
 EOF
@@ -367,20 +414,21 @@ warn_stray_sockets() {
 	fi
 }
 
-# Union of CURRENT (kernel format: "a-b,c ...") and our relay range, as the sorted,
-# merged "a-b,c-d" list the kernel accepts. Pure: the sysctl is never clobbered
-# with just our range when something else already reserved ports.
-merge_ports() { _ports_awk merge "$1"; }
+# Union of CURRENT (kernel format: "a-b,c ..."), our relay range and the host ports
+# (HOST_PORTS, empty unless parse_host_ports ran), as the sorted, merged "a-b,c-d" list
+# the kernel accepts. Pure: the sysctl is never clobbered with just our range when
+# something else already reserved ports.
+merge_ports() { _ports_awk merge "$1" "${RELAY_MIN}-${RELAY_MAX}${HOST_PORTS:+,${HOST_PORTS}}" 0 0; }
 
-# yes/no: does the reserved list CURRENT already cover the whole relay range?
-reserved_covers_relay() { [[ $(_ports_awk covers "$1") == yes ]]; }
+# reserved_covers CURRENT LO HI: does the reserved list CURRENT cover all of LO..HI?
+reserved_covers() { [[ $(_ports_awk covers "$1" "" "$2" "$3") == yes ]]; }
+reserved_covers_relay() { reserved_covers "$1" "$RELAY_MIN" "$RELAY_MAX"; }
 
-# One interval engine for both: mode "merge" prints the union with our range;
-# mode "covers" prints yes|no for "CURRENT alone covers RELAY_MIN..RELAY_MAX".
+# One interval engine for both: mode "merge" prints the union of CURRENT and EXTRA;
+# mode "covers" prints yes|no for "CURRENT alone covers LO..HI".
 _ports_awk() {
-	local mode="$1" cur="$2" extra=""
-	[[ $mode == merge ]] && extra="${RELAY_MIN}-${RELAY_MAX}"
-	printf '%s,%s\n' "$cur" "$extra" | awk -v mode="$mode" -v rlo="$RELAY_MIN" -v rhi="$RELAY_MAX" '
+	local mode="$1" cur="$2" extra="$3"
+	printf '%s,%s\n' "$cur" "$extra" | awk -v mode="$mode" -v rlo="$4" -v rhi="$5" '
 		{ n = split($0, tok, /[ ,\t]+/); c = 0
 		  for (i = 1; i <= n; i++) {
 			if (tok[i] == "") continue
@@ -659,7 +707,12 @@ cmd_apply() {
 	# loaded table is left untouched on a reload (last good remote rules stay), the
 	# legacy table is NOT removed, and apply exits non-zero at the end so the unit
 	# fails and check_22 stays red until the file is fixed.
-	local remote_failed=0
+	local remote_failed=0 host_failed=0
+	# Host ports, same rule: an invalid file never costs the relay reservation.
+	if ! parse_host_ports; then
+		host_failed=1
+		warn "invalid ${HOST_PORTS_CONF}: host service ports NOT reserved (relay range still reserved)"
+	fi
 	if ! parse_deputy_conf; then
 		remote_failed=1
 		warn "invalid ${DEPUTY_CONF}: remote half NOT applied (local guard still loaded)"
@@ -699,7 +752,7 @@ cmd_apply() {
 	cur=$(cat "$RESERVED_PORTS_FILE" 2>/dev/null || true)
 	merged=$(merge_ports "$cur")
 	"$SYSCTL_BIN" -q -w "net.ipv4.ip_local_reserved_ports=${merged}" \
-		|| die "could not reserve ${RELAY_MIN}-${RELAY_MAX} from the ephemeral pool"
+		|| die "could not reserve ${RELAY_MIN}-${RELAY_MAX}${HOST_PORTS:+ and ${HOST_PORTS}} from the ephemeral pool"
 	"$SYSCTL_BIN" -q -w "net.netfilter.nf_conntrack_udp_timeout_stream=${CONNTRACK_UDP_STREAM_TIMEOUT}" \
 		|| warn "could not set nf_conntrack_udp_timeout_stream (nf_conntrack not loaded?); sysctl.d applies it at next boot"
 	warn_stray_sockets
@@ -714,8 +767,11 @@ cmd_apply() {
 	elif (( DEPUTY_ON )); then
 		remote="on (rules $(deputy_rule_ids); hash ${DEPUTY_HASH}; legacy table inet ${LEGACY_DEPUTY_TABLE} $( (( legacy_present )) && echo removed || echo "not present"))"
 	fi
-	log "applied: table inet ${TABLE} (uid ${COTURN_UID}, sfu udp ${sfu_port}, relay ${RELAY_MIN}-${RELAY_MAX}, remote half ${remote})"
-	return "$remote_failed"
+	local host="${HOST_PORTS:-none}"
+	(( host_failed )) && host="FAILED (${HOST_PORTS_CONF} unusable)"
+	log "applied: table inet ${TABLE} (uid ${COTURN_UID}, sfu udp ${sfu_port}, relay ${RELAY_MIN}-${RELAY_MAX}, host ports ${host}, remote half ${remote})"
+	(( remote_failed || host_failed )) && return 1
+	return 0
 }
 
 cmd_remove() {
@@ -782,6 +838,13 @@ cmd_status() {
 	reserved=$(cat "$RESERVED_PORTS_FILE" 2>/dev/null || true)
 	reserved_covers_relay "$reserved" \
 		|| { echo "relay range ${RELAY_MIN}-${RELAY_MAX} not reserved (got '${reserved}')" >&2; return 1; }
+	# (e2) the host's own service ports (host-reserved-ports.conf), each one reserved.
+	parse_host_ports || return 1
+	local spec
+	for spec in ${HOST_PORTS//,/ }; do
+		reserved_covers "$reserved" "${spec%-*}" "${spec#*-}" \
+			|| { echo "host port ${spec} (${HOST_PORTS_CONF}) not reserved (got '${reserved}')" >&2; return 1; }
+	done
 
 	# (a) the RUNNING turnserver must be the uid the table matches: a guard keyed on
 	# 58731 protects nothing while coturn still runs as root (old image) or as any
