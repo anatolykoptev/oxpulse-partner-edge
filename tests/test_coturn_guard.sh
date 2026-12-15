@@ -445,6 +445,35 @@ grep -q "sysctl -q -w net.ipv4.ip_local_reserved_ports=80,443,${g_min}-${g_max}"
 	&& pass "apply writes the UNION live (foreign 80,443 survives)" || fail "apply clobbered the live reservation: $(grep reserved "$STUB_LOG")"
 grep -qE '^net.ipv4.ip_local_reserved_ports = 49152-49999$' "$SYS" && pass "persistent sysctl.d file carries only our range" || fail "sysctl.d file carries more than our range"
 
+# --- host service ports: host-reserved-ports.conf joins the ONE reservation ---------
+# ip_local_reserved_ports is one kernel value; a host with its own fixed-port services
+# lists them in the guard's data file. Silent failure if dropped: the ports sit in the
+# ephemeral pool again and a restart of that service can lose its port to a random
+# outbound socket. Both the persistent line (boot) and the live -w must carry them.
+HP="$TMP/etc/oxpulse-partner-edge/host-reserved-ports.conf"
+printf '%s\n' '# fixture: neutral ports' '5000   # svc a' '6000-6002, 7000' '' > "$HP"
+printf '80,443\n' > "$TMP/reserved"; : > "$STUB_LOG"
+if RESERVED_PORTS_FILE="$TMP/reserved" run_guard "$REPO_ROOT/$GUARD" apply >/dev/null 2>"$TMP/err"; then pass "host ports: apply rc 0 with a valid file"
+else fail "host ports: apply failed with a valid file: $(cat "$TMP/err")"; fi
+grep -qE "^net.ipv4.ip_local_reserved_ports = 5000,6000-6002,7000,${g_min}-${g_max}$" "$SYS" \
+	&& pass "host ports: sysctl.d line = host ports + relay range (survives reboot)" \
+	|| fail "host ports: sysctl.d line wrong: $(grep reserved_ports "$SYS")"
+grep -q "sysctl -q -w net.ipv4.ip_local_reserved_ports=80,443,5000,6000-6002,7000,${g_min}-${g_max}$" "$STUB_LOG" \
+	&& pass "host ports: live reservation = current + host ports + relay range" \
+	|| fail "host ports: live reservation wrong: $(grep reserved "$STUB_LOG")"
+# invalid file: never costs the relay reservation, apply exits non-zero
+for bad in 'abc' '70000' '7000-6000' "$((g_min + 10))" "$((g_min - 5))-$((g_min + 5))"; do
+	printf '5000\n%s\n' "$bad" > "$HP"; : > "$STUB_LOG"
+	if RESERVED_PORTS_FILE="$TMP/reserved.empty" run_guard "$REPO_ROOT/$GUARD" apply >/dev/null 2>"$TMP/err"; then
+		fail "host ports: apply rc 0 with invalid token '$bad'"
+	else pass "host ports: apply exits non-zero on invalid token '$bad'"; fi
+	grep -q "${HP}:2:" "$TMP/err" || fail "host ports: error for '$bad' does not name FILE:LINE: $(cat "$TMP/err")"
+	grep -q "sysctl -q -w net.ipv4.ip_local_reserved_ports=${g_min}-${g_max}$" "$STUB_LOG" \
+		&& pass "host ports: invalid file '$bad' still reserves the relay range" \
+		|| fail "host ports: invalid file '$bad' lost the relay reservation: $(grep reserved "$STUB_LOG")"
+done
+rm -f "$HP"
+
 # --- (9) fresh install: guard loaded before the FIRST coturn container start -------
 i_g=$(grep -n -m1 '^systemd_guard_early$' install.sh || true); i_g=${i_g%%:*}
 i_c2=$(grep -n -m1 '(cd "\$PREFIX_ETC" && .*docker compose up -d)' install.sh || true); i_c2=${i_c2%%:*}
@@ -499,6 +528,12 @@ printf '#!/bin/bash\n[[ "$*" == *-uanp* ]] && cat "%s/ssout"\nexit 0\n' "$SD" > 
 status_rc && pass "status: turnserver's own relay sockets are fine" || fail "status flagged coturn's own relay socket: $(cat "$SD/out")"
 mkstatus norule; printf 'type filter hook output priority mangle; policy accept;\n' > "$SD/chain"
 status_rc && fail "status passed without the drop rule" || pass "status FAILS when the rule set lacks the drop rule"
+mkstatus hp_ok; printf '5000\n6000-6002\n' > "$SD/hp.conf"; printf '%s\n' "5000,6000-6002,${g_min}-${g_max}" > "$SD/reserved"
+HOST_PORTS_CONF="$SD/hp.conf" status_rc && pass "status: host ports reserved -> in force" || fail "status failed with host ports reserved: $(cat "$SD/out")"
+mkstatus hp_miss; printf '5000\n6000-6002\n' > "$SD/hp.conf"; printf '%s\n' "5000,6000-6001,${g_min}-${g_max}" > "$SD/reserved"
+HOST_PORTS_CONF="$SD/hp.conf" status_rc && fail "status passed with host port 6002 unreserved" || pass "status FAILS when a host port is not reserved"
+mkstatus hp_bad; printf 'x\n' > "$SD/hp.conf"
+HOST_PORTS_CONF="$SD/hp.conf" status_rc && fail "status passed with an invalid host-reserved-ports.conf" || pass "status FAILS on an invalid host-reserved-ports.conf"
 mkstatus noresv; printf '80,443\n' > "$SD/reserved"
 status_rc && fail "status passed with the range unreserved" || pass "status FAILS when the relay range is not reserved"
 mkstatus widerr; printf '49000-50500\n' > "$SD/reserved"
